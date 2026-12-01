@@ -722,6 +722,12 @@ main() {
     load core.sh
     add tcp
 
+    # 自动尝试启用 BBR 拥塞控制加速 (不支持的容器/旧内核会温和跳过，不影响安装)
+    if [[ -f "${is_sh_dir}/src/bbr.sh" ]]; then
+        load bbr.sh
+        _try_enable_bbr auto || true
+    fi
+
     echo -e "\n${green}${brand} 安装完成! 可直接输入 ${cyan}${brand}${green} (或 ${cyan}${brand,,}${green}) 管理服务.${none}\n"
 
     exit_and_del_tmpdir ok

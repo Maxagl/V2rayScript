@@ -429,21 +429,31 @@ create() {
         ;;
     config.json)
         get_port
-        is_log='log:{access:"/var/log/'"$is_core"'/access.log",error:"/var/log/'"$is_core"'/error.log",loglevel:"warning"}'
-        is_dns='dns:{}'
+        # 关闭 access.log 写盘降低 I/O 开销，仅保留 error.log 便于排错 (如需开启可执行 BangBang log warning)
+        is_log='log:{access:"none",error:"/var/log/'"$is_core"'/error.log",loglevel:"warning"}'
+        # 使用高速公共 DNS + 本机回退，避免 VPS 默认 resolv.conf 解析慢导致卡顿
+        is_dns='dns:{servers:["1.1.1.1","8.8.8.8","localhost"]}'
         is_api='api:{tag:"api",services:["HandlerService","LoggerService","StatsService"]}'
         is_stats='stats:{}'
         is_policy_system='system:{statsInboundUplink:true,statsInboundDownlink:true,statsOutboundUplink:true,statsOutboundDownlink:true}'
-        is_policy='policy:{levels:{"0":{handshake:'"$((${tmp_port:0:1} + 1))"',connIdle:'"${tmp_port:0:3}"',uplinkOnly:'"$((${tmp_port:2:1} + 1))"',downlinkOnly:'"$((${tmp_port:3:1} + 3))"',statsUserUplink:true,statsUserDownlink:true}},'"$is_policy_system"'}'
+        # 使用稳定合理的固定超时参数 (handshake=8s, connIdle=300s, uplinkOnly=2s, downlinkOnly=5s)，避免随机短超时引发断流
+        is_policy='policy:{levels:{"0":{handshake:8,connIdle:300,uplinkOnly:2,downlinkOnly:5,statsUserUplink:true,statsUserDownlink:true}},'"$is_policy_system"'}'
         is_ban_ad='{type:"field",domain:["geosite:category-ads-all"],marktag:"ban_ad",outboundTag:"block"}'
         is_ban_bt='{type:"field",protocol:["bittorrent"],marktag:"ban_bt",outboundTag:"block"}'
-        is_ban_cn='{type:"field",ip:["geoip:cn"],marktag:"ban_geoip_cn",outboundTag:"block"}'
         is_openai='{type:"field",domain:["domain:openai.com"],marktag:"fix_openai",outboundTag:"direct"}'
-        is_routing='routing:{domainStrategy:"IPIfNonMatch",rules:[{type:"field",inboundTag:["api"],outboundTag:"api"},'"$is_ban_bt"','"$is_ban_cn"','"$is_openai"',{type:"field",ip:["geoip:private"],outboundTag:"block"}]}'
+        # 不再硬屏蔽 geoip:cn，避免客户端开启全局模式或访问混合资源时被服务端黑洞卡死
+        is_routing='routing:{domainStrategy:"IPIfNonMatch",rules:[{type:"field",inboundTag:["api"],outboundTag:"api"},'"$is_ban_bt"','"$is_openai"',{type:"field",ip:["geoip:private"],outboundTag:"block"}]}'
         is_inbounds='inbounds:[{tag:"api",port:'"$tmp_port"',listen:"127.0.0.1",protocol:"dokodemo-door",settings:{address:"127.0.0.1"}}]'
-        is_outbounds='outbounds:[{tag:"direct",protocol:"freedom"},{tag:"block",protocol:"blackhole"}]'
+        # IPv4 服务器优先走 UseIPv4 避免残缺 IPv6 绕路卡顿；纯 IPv6 服务器自动使用 UseIP
+        local is_freedom_strategy="UseIPv4"
+        [[ ${ip:-} == *:* ]] && is_freedom_strategy="UseIP"
+        is_outbounds='outbounds:[{tag:"direct",protocol:"freedom",settings:{domainStrategy:"'"$is_freedom_strategy"'"}},{tag:"block",protocol:"blackhole"}]'
         is_server_config_json=$(jq '{'"$is_log"','"$is_dns"','"$is_api"','"$is_stats"','"$is_policy"','"$is_routing"','"$is_inbounds"','"$is_outbounds"'}' <<<{})
-        cat <<<$is_server_config_json >$is_config_json
+        if [[ -n ${is_server_config_json} ]]; then
+            printf '%s\n' "${is_server_config_json}" >"${is_config_json}.tmp" && mv -f "${is_config_json}.tmp" "${is_config_json}"
+        else
+            err "生成 ${is_config_json} 失败."
+        fi
         manage restart &
         ;;
     esac
