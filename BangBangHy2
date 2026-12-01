@@ -332,10 +332,14 @@ prompt_cert() {
             [[ ${cont,,} != "y" ]] && exit 1
         fi
 
+        local acme_email="admin@${domain}"
         if [[ ! -x /root/.acme.sh/acme.sh ]]; then
-            curl -fsSL https://get.acme.sh | sh -s "email=$(gen_random_pwd)@example.com" || _err "安装 acme.sh 失败."
+            curl -fsSL https://get.acme.sh | sh -s "email=${acme_email}" || _err "安装 acme.sh 失败."
+        elif [[ -f /root/.acme.sh/account.conf ]] && grep -q '@example\.com' /root/.acme.sh/account.conf; then
+            sed -i "s|ACCOUNT_EMAIL=.*|ACCOUNT_EMAIL='${acme_email}'|" /root/.acme.sh/account.conf
         fi
         /root/.acme.sh/acme.sh --set-default-ca --server letsencrypt
+        /root/.acme.sh/acme.sh --register-account -m "${acme_email}" --server letsencrypt &>/dev/null || true
         local acme_flags=(--issue -d "${domain}" --standalone -k ec-256)
         [[ ${HY_SERVER_IP} == *:* ]] && acme_flags+=(--listen-v6)
         /root/.acme.sh/acme.sh "${acme_flags[@]}" || _err "ACME 证书签发失败，请确认 80 端口未被占用且域名解析正确."
@@ -811,11 +815,12 @@ do_update_core() {
 }
 
 do_update_sh() {
-    local url="https://raw.githubusercontent.com/${script_repo}/${script_branch}/BangBangHy2?t=$(date +%s)"
+    local api_url="https://api.github.com/repos/${script_repo}/contents/BangBangHy2?ref=${script_branch}"
+    local raw_url="https://raw.githubusercontent.com/${script_repo}/${script_branch}/BangBangHy2?t=$(date +%s)"
     local tmpsh
     tmpsh=$(mktemp -t "${brand}-hy2sh.XXXXXX")
     _yellow "正在更新 BangBangHy2 管理脚本..."
-    if fetch_file "${url}" "${tmpsh}" && bash -n "${tmpsh}" 2>/dev/null; then
+    if (curl -fsSL --connect-timeout 15 -H "Accept: application/vnd.github.raw" "${api_url}" -o "${tmpsh}" 2>/dev/null || fetch_file "${raw_url}" "${tmpsh}") && bash -n "${tmpsh}" 2>/dev/null; then
         mv -f "${tmpsh}" "${hy_cmd}"
         chmod +x "${hy_cmd}"
         ln -sf "${hy_cmd}" "${hy_cmd_lower}"

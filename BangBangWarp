@@ -384,7 +384,11 @@ configure_hy2_warp() {
     echo "HY_WARP_PORT=\"${WARP_PORT}\"" >>"${hy2_meta}"
 
     if [[ -x ${hy2_cmd} ]]; then
-        "${hy2_cmd}" reload-config || _err "重新渲染 Hysteria 2 配置失败."
+        if ! "${hy2_cmd}" reload-config 2>/dev/null; then
+            _yellow "检测到旧版 BangBangHy2，正在自动更新后再应用 WARP 配置..."
+            "${hy2_cmd}" update-sh || _err "自动更新 BangBangHy2 失败，请手动执行 hy2 update-sh 后重试."
+            "${hy2_cmd}" reload-config || _err "重新渲染 Hysteria 2 配置失败."
+        fi
         _green "已更新 BangBang Hysteria 2 WARP 出站模式为: ${mode} (已重启 hysteria-server)."
     else
         _warn "已写入元数据，请执行 BangBangHy2 reload-config 使 Hysteria 2 配置生效."
