@@ -1,0 +1,712 @@
+#!/bin/bash
+#
+# BangBangScript - BangBang (V2Ray) 一键安装脚本
+# 基于开源项目优化重构，统一内部品牌与命令标识为 BangBang
+
+author="BangBang"
+brand="BangBang"
+
+# 终端颜色定义
+red='\e[31m'
+yellow='\e[33m'
+gray='\e[90m'
+green='\e[92m'
+blue='\e[94m'
+magenta='\e[95m'
+cyan='\e[96m'
+none='\e[0m'
+
+_red() { echo -e "${red}$*${none}"; }
+_blue() { echo -e "${blue}$*${none}"; }
+_cyan() { echo -e "${cyan}$*${none}"; }
+_green() { echo -e "${green}$*${none}"; }
+_yellow() { echo -e "${yellow}$*${none}"; }
+_magenta() { echo -e "${magenta}$*${none}"; }
+_red_bg() { echo -e "\e[41m$*${none}"; }
+
+is_err=$(_red_bg "错误!")
+is_warn=$(_red_bg "警告!")
+
+err() {
+    echo -e "\n${is_err} $*\n" >&2
+    exit 1
+}
+
+warn() {
+    echo -e "\n${is_warn} $*\n"
+}
+
+# 核心与目录配置
+# 注: is_core 与目录路径保持 v2ray 以确保与 V2Ray 内核包及下游管理模块兼容
+is_core="v2ray"
+is_core_name="${brand}"
+is_core_dir="/etc/${is_core}"
+is_core_bin="${is_core_dir}/bin/${is_core}"
+is_core_repo="v2fly/${is_core}-core"
+is_conf_dir="${is_core_dir}/conf"
+is_log_dir="/var/log/${is_core}"
+is_sh_bin="/usr/local/bin/${is_core}"
+is_brand_bin="/usr/local/bin/${brand}"
+is_brand_bin_lower="/usr/local/bin/${brand,,}"
+is_sh_dir="${is_core_dir}/sh"
+# 上游管理脚本仓库 (默认指向可用 release 源，可通过 -r/--repo 或环境变量 BANGBANG_SH_REPO 覆盖)
+is_sh_repo="${BANGBANG_SH_REPO:-233boy/v2ray}"
+is_pkg="wget unzip"
+is_config_json="${is_core_dir}/config.json"
+
+# 临时状态变量
+tmpdir=""
+tmpcore=""
+tmpsh=""
+tmpjq=""
+tmpip=""
+is_core_ok=""
+is_sh_ok=""
+is_jq_ok=""
+is_pkg_ok=""
+
+# 运行期选项
+cmd=""
+is_wget=""
+is_curl=""
+is_jq_arch=""
+is_core_arch=""
+is_core_file=""
+is_core_ver=""
+local_install=""
+proxy=""
+jq_not_found=""
+ip=""
+is_new_install=""
+
+# 清理临时目录
+cleanup_tmpdir() {
+    if [[ -n ${tmpdir:-} && -d ${tmpdir} ]]; then
+        rm -rf "${tmpdir}"
+    fi
+}
+
+on_interrupt() {
+    echo
+    msg err "安装已被用户中断."
+    cleanup_tmpdir
+    exit 130
+}
+
+trap cleanup_tmpdir EXIT
+trap on_interrupt INT TERM
+
+# 加载已安装的子脚本
+load() {
+    # shellcheck disable=SC1090
+    . "${is_sh_dir}/src/$1"
+}
+
+# 兼容下游管理脚本的 wget 封装
+_wget() {
+    if [[ -n ${proxy} ]]; then
+        export http_proxy="${proxy}"
+        export https_proxy="${proxy}"
+        export all_proxy="${proxy}"
+    fi
+    wget --no-check-certificate --connect-timeout=15 --read-timeout=60 "$@"
+}
+
+# 统一日志输出 (在 load core.sh 前使用)
+msg() {
+    local level="$1"
+    shift || true
+    local color="${cyan}"
+    case "${level}" in
+    warn)
+        color="${yellow}"
+        ;;
+    err)
+        color="${red}"
+        ;;
+    ok)
+        color="${green}"
+        ;;
+    info)
+        color="${cyan}"
+        ;;
+    esac
+    echo -e "${color}$(date +'%T')${none}) [${brand}] $*"
+}
+
+# 帮助信息
+show_help() {
+    cat <<EOF
+${brand} 安装脚本 (BangBangScript) by ${author}
+
+Usage: $0 [-f <path> | -l | -p <addr> | -v <ver> | -r <owner/repo> | -h]
+  -f, --core-file <path>          自定义 ${brand} 内核压缩包路径, e.g., -f /root/${is_core}-linux-64.zip
+  -l, --local-install             从当前目录本地安装管理脚本
+  -p, --proxy <addr>              使用代理下载, e.g., -p http://127.0.0.1:2333 或 -p socks5://127.0.0.1:2333
+  -v, --core-version <ver>        自定义 ${brand} 内核版本, e.g., -v v5.4.1
+  -r, --repo <owner/repo>         自定义管理脚本 GitHub 仓库 (默认: ${is_sh_repo})
+  -h, --help                      显示此帮助界面
+EOF
+    exit 0
+}
+
+# 系统与权限检查
+check_env() {
+    # 检查 root 权限
+    if [[ ${EUID} -ne 0 ]]; then
+        err "当前非 ${yellow}ROOT 用户${none}, 请使用 root 权限运行 ${brand} 安装脚本."
+    fi
+
+    # 检查包管理器 (支持 Debian/Ubuntu/CentOS/RHEL/Rocky/Alma/Fedora)
+    cmd=$(type -P apt-get || type -P dnf || type -P yum || true)
+    if [[ -z ${cmd} ]]; then
+        err "${brand} 脚本仅支持使用 ${yellow}(apt-get / dnf / yum)${none} 的 Linux 系统 (Ubuntu / Debian / CentOS / Rocky / Alma)."
+    fi
+
+    # 检查 systemd
+    if [[ -z $(type -P systemctl) ]]; then
+        err "此系统缺少 ${yellow}(systemctl)${none}, 请先安装 systemd 后重试."
+    fi
+
+    # 检查架构
+    case "$(uname -m)" in
+    amd64 | x86_64)
+        is_jq_arch="amd64"
+        is_core_arch="64"
+        ;;
+    *aarch64* | *arm64* | *armv8*)
+        is_jq_arch="arm64"
+        is_core_arch="arm64-v8a"
+        ;;
+    *)
+        err "${brand} 脚本仅支持 64 位系统 (x86_64 / arm64), 当前架构: $(uname -m)"
+        ;;
+    esac
+
+    is_wget=$(type -P wget || true)
+    is_curl=$(type -P curl || true)
+}
+
+# 初始化安全临时目录
+init_tmpdir() {
+    tmpdir=$(mktemp -d -t "${brand}.XXXXXX" 2>/dev/null || true)
+    if [[ -z ${tmpdir} || ! -d ${tmpdir} ]]; then
+        tmpdir="/tmp/${brand}-$$-${RANDOM}"
+        mkdir -p "${tmpdir}" || err "无法创建临时目录: ${tmpdir}"
+    fi
+    chmod 700 "${tmpdir}"
+
+    tmpcore="${tmpdir}/tmpcore"
+    tmpsh="${tmpdir}/tmpsh"
+    tmpjq="${tmpdir}/tmpjq"
+    tmpip="${tmpdir}/tmpip"
+    is_core_ok="${tmpdir}/is_core_ok"
+    is_sh_ok="${tmpdir}/is_sh_ok"
+    is_jq_ok="${tmpdir}/is_jq_ok"
+    is_pkg_ok="${tmpdir}/is_pkg_ok"
+}
+
+# 安装系统依赖包 (避免在 yum/dnf 上误执行全系统 update)
+install_pkg() {
+    local missing_pkgs=()
+    local p
+    for p in "$@"; do
+        if [[ -z $(type -P "${p}") ]]; then
+            missing_pkgs+=("${p}")
+        fi
+    done
+
+    if [[ ${#missing_pkgs[@]} -eq 0 ]]; then
+        : >"${is_pkg_ok}"
+        return 0
+    fi
+
+    msg warn "安装依赖包 > ${missing_pkgs[*]}"
+    if [[ ${cmd} == *apt-get ]]; then
+        if DEBIAN_FRONTEND=noninteractive "${cmd}" install -y -qq "${missing_pkgs[@]}" &>/dev/null; then
+            : >"${is_pkg_ok}"
+            return 0
+        fi
+        DEBIAN_FRONTEND=noninteractive "${cmd}" update -qq &>/dev/null
+        if DEBIAN_FRONTEND=noninteractive "${cmd}" install -y -qq "${missing_pkgs[@]}" &>/dev/null; then
+            : >"${is_pkg_ok}"
+            return 0
+        fi
+    else
+        if "${cmd}" install -y -q "${missing_pkgs[@]}" &>/dev/null; then
+            : >"${is_pkg_ok}"
+            return 0
+        fi
+        "${cmd}" install -y -q epel-release &>/dev/null || true
+        "${cmd}" makecache -q &>/dev/null || true
+        if "${cmd}" install -y -q "${missing_pkgs[@]}" &>/dev/null; then
+            : >"${is_pkg_ok}"
+            return 0
+        fi
+    fi
+
+    return 1
+}
+
+# 统一下载函数 (自动支持 HTTP/HTTPS/SOCKS5 代理，优先在 SOCKS 场景使用 curl)
+fetch_file() {
+    local url="$1"
+    local out="$2"
+    local use_curl=""
+
+    if [[ ${proxy} == socks* ]]; then
+        use_curl=1
+    elif [[ -n ${is_curl} && -z ${is_wget} ]]; then
+        use_curl=1
+    fi
+
+    if [[ -n ${use_curl} ]]; then
+        if [[ -z $(type -P curl) ]]; then
+            return 1
+        fi
+        local curl_args=(-fSL --connect-timeout 15 --max-time 300 --retry 3 --retry-delay 2 -o "${out}")
+        [[ -n ${proxy} ]] && curl_args+=(-x "${proxy}")
+        curl "${curl_args[@]}" "${url}" &>/dev/null
+    else
+        _wget -t 3 --retry-connrefused -q "${url}" -O "${out}"
+    fi
+}
+
+# 下载文本内容 (用于探测服务器真实公网 IP，不走代理以避免误取代理出口 IP)
+fetch_text() {
+    local ip_flag="$1"
+    local url="$2"
+    if [[ -n $(type -P curl) ]]; then
+        curl -fsSL --noproxy '*' "${ip_flag}" --connect-timeout 5 --max-time 8 "${url}" 2>/dev/null
+    elif [[ -n $(type -P wget) ]]; then
+        wget --no-proxy --no-check-certificate "${ip_flag}" --timeout=6 -t 1 -qO- "${url}" 2>/dev/null
+    else
+        return 1
+    fi
+}
+
+# 下载核心、管理脚本或 jq
+download() {
+    local target="$1"
+    local link=""
+    local fallback_link=""
+    local name=""
+    local tmpfile=""
+    local is_ok=""
+
+    case "${target}" in
+    core)
+        if [[ -n ${is_core_ver} ]]; then
+            link="https://github.com/${is_core_repo}/releases/download/${is_core_ver}/${is_core}-linux-${is_core_arch}.zip"
+        else
+            link="https://github.com/${is_core_repo}/releases/latest/download/${is_core}-linux-${is_core_arch}.zip"
+        fi
+        name="${brand} 内核"
+        tmpfile="${tmpcore}"
+        is_ok="${is_core_ok}"
+        ;;
+    sh)
+        link="https://github.com/${is_sh_repo}/releases/latest/download/code.zip"
+        name="${brand} 管理脚本"
+        tmpfile="${tmpsh}"
+        is_ok="${is_sh_ok}"
+        ;;
+    jq)
+        link="https://github.com/jqlang/jq/releases/latest/download/jq-linux-${is_jq_arch}"
+        fallback_link="https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-${is_jq_arch}"
+        name="jq"
+        tmpfile="${tmpjq}"
+        is_ok="${is_jq_ok}"
+        ;;
+    *)
+        return 1
+        ;;
+    esac
+
+    msg warn "下载 ${name} > ${link}"
+    if fetch_file "${link}" "${tmpfile}" && [[ -s ${tmpfile} ]]; then
+        mv -f "${tmpfile}" "${is_ok}"
+        return 0
+    fi
+
+    if [[ -n ${fallback_link} ]]; then
+        msg warn "主链接失败，尝试备用链接下载 ${name} > ${fallback_link}"
+        if fetch_file "${fallback_link}" "${tmpfile}" && [[ -s ${tmpfile} ]]; then
+            mv -f "${tmpfile}" "${is_ok}"
+            return 0
+        fi
+    fi
+
+    rm -f "${tmpfile}"
+    return 1
+}
+
+# 校验提取结果是否为合法 IPv4 / IPv6 地址
+is_valid_ip() {
+    local candidate="$1"
+    [[ ${candidate} =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ || ${candidate} =~ ^[0-9a-fA-F:]+$ && ${candidate} == *:* ]]
+}
+
+# 多源探测服务器公网 IP (优先 IPv4，失败后回退 IPv6)
+get_ip() {
+    local family candidate raw
+    local endpoints=(
+        "https://api.ipify.org"
+        "https://one.one.one.one/cdn-cgi/trace"
+        "https://ifconfig.me/ip"
+        "https://icanhazip.com"
+    )
+    local url
+
+    for family in -4 -6; do
+        for url in "${endpoints[@]}"; do
+            raw=$(fetch_text "${family}" "${url}" || true)
+            [[ -z ${raw} ]] && continue
+            if [[ ${url} == *cdn-cgi/trace* ]]; then
+                candidate=$(awk -F= '/^ip=/{print $2; exit}' <<<"${raw}")
+            else
+                candidate=$(head -n1 <<<"${raw}")
+            fi
+            candidate="${candidate//[[:space:]]/}"
+            if is_valid_ip "${candidate}"; then
+                printf '%s\n' "${candidate}" >"${tmpip}"
+                return 0
+            fi
+        done
+    done
+    return 1
+}
+
+# 检查后台任务完成状态
+check_status() {
+    local is_fail=""
+
+    if [[ ! -f ${is_pkg_ok} ]]; then
+        msg err "安装依赖包失败"
+        msg err "请尝试手动安装依赖包: ${cmd} install -y ${is_pkg}"
+        is_fail=1
+    fi
+
+    if [[ ! -f ${is_core_ok} ]]; then
+        msg err "下载 ${brand} 内核失败"
+        is_fail=1
+    fi
+
+    if [[ ! -f ${is_sh_ok} ]]; then
+        msg err "下载 ${brand} 管理脚本失败"
+        is_fail=1
+    fi
+
+    if [[ ! -f ${is_jq_ok} ]]; then
+        msg err "下载 jq 失败"
+        is_fail=1
+    fi
+
+    if [[ -n ${is_fail} ]]; then
+        exit_and_del_tmpdir
+    fi
+}
+
+# 参数解析
+pass_args() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+        -f | --core-file)
+            if [[ $# -lt 2 || -z $2 ]]; then
+                err "($1) 缺少必需参数, 正确使用示例: [$1 /root/${is_core}-linux-64.zip]"
+            elif [[ ! -f $2 ]]; then
+                err "($2) 不是一个常规的文件."
+            fi
+            is_core_file="$2"
+            shift 2
+            ;;
+        -l | --local-install)
+            if [[ ! -f "${PWD}/src/core.sh" || ! -f "${PWD}/${is_core}.sh" ]]; then
+                err "当前目录 (${PWD}) 非完整的脚本目录."
+            fi
+            local_install=1
+            shift
+            ;;
+        -p | --proxy)
+            if [[ $# -lt 2 || -z $2 ]]; then
+                err "($1) 缺少必需参数, 正确使用示例: [$1 http://127.0.0.1:2333 或 $1 socks5://127.0.0.1:2333]"
+            fi
+            proxy="$2"
+            shift 2
+            ;;
+        -v | --core-version)
+            if [[ $# -lt 2 || -z $2 ]]; then
+                err "($1) 缺少必需参数, 正确使用示例: [$1 v5.4.1]"
+            fi
+            local ver_clean="${2#[vV]}"
+            if [[ ! ${ver_clean} =~ ^[0-9]+(\.[0-9]+)*(-[a-zA-Z0-9._-]+)?$ ]]; then
+                err "($2) 版本号格式无效, 正确使用示例: [$1 v5.4.1]"
+            fi
+            is_core_ver="v${ver_clean}"
+            shift 2
+            ;;
+        -r | --repo)
+            if [[ $# -lt 2 || -z $2 || $2 != */* ]]; then
+                err "($1) 缺少有效的 GitHub 仓库参数, 正确使用示例: [$1 owner/repo]"
+            fi
+            is_sh_repo="$2"
+            shift 2
+            ;;
+        -h | --help)
+            show_help
+            ;;
+        *)
+            echo -e "\n${is_err} ($*) 为未知参数...\n" >&2
+            show_help
+            ;;
+        esac
+    done
+
+    if [[ -n ${is_core_ver} && -n ${is_core_file} ]]; then
+        err "无法同时自定义 ${brand} 内核版本和 ${brand} 内核文件."
+    fi
+}
+
+# 校验内核压缩包完整性
+verify_core_zip() {
+    local zip_path="$1"
+    local extract_dir="${tmpdir}/testzip"
+    mkdir -p "${extract_dir}"
+
+    if ! unzip -tq "${zip_path}" &>/dev/null; then
+        msg err "${brand} 内核压缩包校验失败 (文件损坏或非有效 zip)."
+        exit_and_del_tmpdir
+    fi
+
+    if ! unzip -qo "${zip_path}" -d "${extract_dir}" &>/dev/null; then
+        msg err "${brand} 内核压缩包解压测试失败."
+        exit_and_del_tmpdir
+    fi
+
+    local req_file
+    for req_file in "${is_core}" geoip.dat geosite.dat; do
+        if [[ ! -f "${extract_dir}/${req_file}" ]]; then
+            msg err "${brand} 内核压缩包缺少必要文件: ${req_file}"
+            exit_and_del_tmpdir
+        fi
+    done
+}
+
+# 将已解压的管理脚本内部品牌标识统一替换为 BangBang (同时保留上游仓库地址与核心兼容性)
+apply_bangbang_branding() {
+    local init_file="${is_sh_dir}/src/init.sh"
+    local core_file="${is_sh_dir}/src/core.sh"
+
+    if [[ -f ${init_file} ]]; then
+        # 先固定上游下载仓库，避免修改 author 后导致 update sh 失效
+        sed -i \
+            -e "s|^is_sh_repo=.*|is_sh_repo=\"${is_sh_repo}\"|" \
+            -e "s|^author=.*|author=\"${author}\"|" \
+            -e "s|^is_core_name=.*|is_core_name=\"${brand}\"|" \
+            "${init_file}"
+    fi
+
+    if [[ -f ${core_file} ]]; then
+        # 1) 修复 core.sh 在自定义 is_core_name 时的服务失败判定
+        # 2) 节点备注前缀与默认 Socks 用户名统一改为 BangBang
+        # 3) 卸载时一并清理 BangBang 命令软链接 (幂等匹配)
+        sed -i \
+            -e 's|is_run_fail=${is_do_name_msg,,}|is_run_fail=$is_do_name|g' \
+            -e "s|233boy-|${brand}-|g" \
+            -e "s|is_socks_user=233boy|is_socks_user=${brand}|g" \
+            -e "s|rm -rf \$is_core_dir \$is_log_dir \$is_sh_bin /lib/systemd/system|rm -rf \$is_core_dir \$is_log_dir \$is_sh_bin ${is_brand_bin} ${is_brand_bin_lower} /lib/systemd/system|g" \
+            "${core_file}"
+    fi
+}
+
+# 幂等写入 bashrc 别名
+ensure_bashrc_alias() {
+    local alias_line="$1"
+    local bashrc="/root/.bashrc"
+    touch "${bashrc}" 2>/dev/null || return 0
+    if ! grep -qxF "${alias_line}" "${bashrc}" 2>/dev/null; then
+        echo "${alias_line}" >>"${bashrc}"
+    fi
+}
+
+# 退出并清理临时目录
+exit_and_del_tmpdir() {
+    cleanup_tmpdir
+    if [[ -z ${1:-} ]]; then
+        msg err "安装过程出现错误..."
+        msg err "请检查网络连接、代理设置或上游仓库 (${is_sh_repo}) 后重试."
+        echo
+        exit 1
+    fi
+    exit 0
+}
+
+# 主流程
+main() {
+    # 先解析参数，允许普通用户直接查看 --help
+    if [[ $# -gt 0 ]]; then
+        pass_args "$@"
+    fi
+
+    # 检查系统环境与 root 权限
+    check_env
+
+    # 检查是否已安装
+    if [[ -f ${is_sh_bin} && -d "${is_core_dir}/bin" && -d ${is_sh_dir} && -d ${is_conf_dir} ]]; then
+        err "检测到 ${brand} 脚本已安装, 如需重装请使用 ${green}${brand} reinstall${none} (或 ${green}${is_core} reinstall${none}) 命令."
+    fi
+
+    # 如果使用 SOCKS 代理且系统无 curl，补充安装 curl
+    if [[ ${proxy} == socks* && -z ${is_curl} ]]; then
+        is_pkg="${is_pkg} curl"
+    fi
+
+    # 仅在交互终端下清屏
+    [[ -t 1 && -n ${TERM:-} ]] && clear
+    echo
+    echo "........... ${brand} Script by ${author} .........."
+    echo
+
+    msg warn "开始安装 ${brand}..."
+    [[ -n ${is_core_ver} ]] && msg warn "${brand} 内核版本: ${yellow}${is_core_ver}${none}"
+    [[ -n ${proxy} ]] && msg warn "使用代理: ${yellow}${proxy}${none}"
+
+    # 初始化临时目录
+    init_tmpdir
+
+    # 本地内核文件处理
+    if [[ -n ${is_core_file} ]]; then
+        cp -f "${is_core_file}" "${is_core_ok}"
+        msg warn "${yellow}${brand} 内核文件使用 > ${is_core_file}${none}"
+    fi
+
+    # 本地脚本目录处理
+    if [[ -n ${local_install} ]]; then
+        : >"${is_sh_ok}"
+        msg warn "${yellow}本地获取 ${brand} 管理脚本 > ${PWD}${none}"
+    fi
+
+    # 开启系统自动时间同步
+    if ! timedatectl set-ntp true &>/dev/null; then
+        msg warn "${yellow}\e[4m提醒: 无法自动开启 NTP 时间同步, 时间偏差过大可能会影响 VMess 协议.${none}"
+    fi
+
+    # 检测 jq
+    if [[ -n $(type -P jq) ]]; then
+        : >"${is_jq_ok}"
+    else
+        jq_not_found=1
+    fi
+
+    # 决定是否需要先同步安装下载工具 (wget/curl)
+    local need_sync_pkg=""
+    if [[ ${proxy} == socks* && -z ${is_curl} ]]; then
+        need_sync_pkg=1
+    elif [[ -z ${is_wget} && -z ${is_curl} ]]; then
+        need_sync_pkg=1
+    fi
+
+    if [[ -n ${need_sync_pkg} ]]; then
+        # shellcheck disable=SC2086
+        install_pkg ${is_pkg}
+        is_wget=$(type -P wget || true)
+        is_curl=$(type -P curl || true)
+        if [[ ! -f ${is_pkg_ok} ]]; then
+            check_status
+        fi
+    else
+        # shellcheck disable=SC2086
+        install_pkg ${is_pkg} &
+    fi
+
+    # 并行下载内核、管理脚本、jq 与探测公网 IP
+    [[ -z ${is_core_file} ]] && download core &
+    [[ -z ${local_install} ]] && download sh &
+    [[ -n ${jq_not_found} ]] && download jq &
+    get_ip &
+
+    # 等待所有后台任务结束
+    wait
+
+    # 检查下载与依赖安装状态
+    check_status
+
+    # 读取探测到的公网 IP
+    if [[ -s ${tmpip} ]]; then
+        ip=$(cat "${tmpip}")
+        export ip
+    fi
+    if [[ -z ${ip} ]]; then
+        msg err "获取服务器公网 IP 失败."
+        exit_and_del_tmpdir
+    fi
+
+    # 校验并解压内核压缩包 (本地文件与在线下载统一校验)
+    verify_core_zip "${is_core_ok}"
+
+    # 准备并安装管理脚本目录
+    mkdir -p "${is_sh_dir}"
+    if [[ -n ${local_install} ]]; then
+        cp -rf "${PWD}/"* "${is_sh_dir}/" || {
+            msg err "复制本地脚本目录失败."
+            exit_and_del_tmpdir
+        }
+    else
+        if ! unzip -tq "${is_sh_ok}" &>/dev/null || ! unzip -qo "${is_sh_ok}" -d "${is_sh_dir}" &>/dev/null; then
+            msg err "解压 ${brand} 管理脚本失败 (压缩包可能已损坏)."
+            exit_and_del_tmpdir
+        fi
+    fi
+
+    # 应用 BangBang 内部品牌定制
+    apply_bangbang_branding
+
+    # 安装内核二进制与规则文件
+    mkdir -p "${is_core_dir}/bin"
+    cp -rf "${tmpdir}/testzip/"* "${is_core_dir}/bin/" || {
+        msg err "安装 ${brand} 内核文件失败."
+        exit_and_del_tmpdir
+    }
+
+    # 创建管理命令软链接与幂等 alias (同时支持 BangBang / bangbang / v2ray)
+    ln -sf "${is_sh_dir}/${is_core}.sh" "${is_sh_bin}"
+    ln -sf "${is_sh_bin}" "${is_brand_bin}"
+    ln -sf "${is_sh_bin}" "${is_brand_bin_lower}"
+
+    ensure_bashrc_alias "alias ${is_core}=${is_sh_bin}"
+    ensure_bashrc_alias "alias ${brand}=${is_sh_bin}"
+    ensure_bashrc_alias "alias ${brand,,}=${is_sh_bin}"
+
+    # 安装 jq (仅在本地未安装时覆盖)
+    if [[ -n ${jq_not_found} ]]; then
+        mv -f "${is_jq_ok}" /usr/bin/jq
+        chmod +x /usr/bin/jq
+    fi
+
+    # 设置可执行权限
+    chmod +x "${is_core_bin}" "${is_sh_bin}"
+
+    # 创建日志目录与配置目录
+    mkdir -p "${is_log_dir}" "${is_conf_dir}"
+
+    msg ok "正在生成 ${brand} 系统服务与初始配置..."
+
+    # 注册 systemd 服务
+    load systemd.sh
+    is_new_install=1
+    if ! install_service "${is_core}" &>/dev/null; then
+        msg err "注册 ${brand} systemd 服务失败."
+        exit_and_del_tmpdir
+    fi
+
+    # 加载核心管理模块并创建默认 TCP 配置
+    load core.sh
+    add tcp
+
+    echo -e "\n${green}${brand} 安装完成! 可直接输入 ${cyan}${brand}${green} (或 ${cyan}${brand,,}${green}) 管理服务.${none}\n"
+
+    exit_and_del_tmpdir ok
+}
+
+# 启动安装
+main "$@"
