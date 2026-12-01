@@ -460,6 +460,8 @@ HY_KEY_PATH="${HY_KEY_PATH}"
 HY_SNI="${HY_SNI}"
 HY_INSECURE="${HY_INSECURE}"
 HY_MASQ_SITE="${HY_MASQ_SITE}"
+HY_WARP_MODE="${HY_WARP_MODE:-off}"
+HY_WARP_PORT="${HY_WARP_PORT:-40000}"
 EOF
     chmod 600 "${hy_meta}"
 }
@@ -499,6 +501,56 @@ masquerade:
     url: https://${HY_MASQ_SITE}
     rewriteHost: true
 EOF
+
+    # 如启用了 BangBangWarp 联动，自动追加 Hysteria 2 官方 outbounds 与 ACL 分流/全局出站规则
+    local warp_mode="${HY_WARP_MODE:-off}"
+    local warp_port="${HY_WARP_PORT:-40000}"
+    if [[ ${warp_mode} == "split" ]]; then
+        cat >>"${hy_conf}" <<EOF
+
+outbounds:
+  - name: warp
+    type: socks5
+    socks5:
+      addr: 127.0.0.1:${warp_port}
+  - name: direct
+    type: direct
+
+acl:
+  inline:
+    - warp(suffix:openai.com)
+    - warp(suffix:chatgpt.com)
+    - warp(suffix:oaistatic.com)
+    - warp(suffix:oaiusercontent.com)
+    - warp(suffix:anthropic.com)
+    - warp(suffix:claude.ai)
+    - warp(suffix:gemini.google.com)
+    - warp(suffix:generativelanguage.googleapis.com)
+    - warp(suffix:netflix.com)
+    - warp(suffix:nflxvideo.net)
+    - warp(suffix:disneyplus.com)
+    - warp(suffix:spotify.com)
+    - warp(suffix:tiktok.com)
+    - direct(all)
+EOF
+    elif [[ ${warp_mode} == "global" ]]; then
+        cat >>"${hy_conf}" <<EOF
+
+outbounds:
+  - name: warp
+    type: socks5
+    socks5:
+      addr: 127.0.0.1:${warp_port}
+
+acl:
+  inline:
+    - reject(10.0.0.0/8)
+    - reject(172.16.0.0/12)
+    - reject(192.168.0.0/16)
+    - reject(127.0.0.0/8)
+    - warp(all)
+EOF
+    fi
     chmod 600 "${hy_conf}"
 
     local server_host="${HY_SERVER_IP}"
@@ -853,6 +905,11 @@ main() {
     log) journalctl -u hysteria-server -f ;;
     update) do_update_core ;;
     update-sh) do_update_sh ;;
+    reload-config)
+        load_meta
+        render_configs
+        systemctl restart hysteria-server
+        ;;
     *) _err "未知命令: ${subcmd}，请使用 $0 -h 查看帮助." ;;
     esac
 }

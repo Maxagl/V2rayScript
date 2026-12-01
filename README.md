@@ -1,9 +1,10 @@
-# BangBang VPS 脚本工具箱 (V2Ray + Hysteria 2)
+# BangBang VPS 脚本工具箱 (V2Ray + Hysteria 2 + WARP)
 
-自托管、零广告、深度优化的 **BangBang** 一键部署套件，同时提供两套互相独立、可在同一台 VPS 上并存互补的代理服务：
+自托管、零广告、深度优化的 **BangBang** 一键部署套件，提供三套互不冲突、可联动配合的服务：
 
-- **[BangBangScript](./BangBangScript)**（管理命令 `BangBang` / `bangbang`）：**V2Ray** 体系（VMess / VLESS / Trojan / Shadowsocks / Socks），TCP/TLS 稳定兜底。
-- **[BangBangHy2](./BangBangHy2)**（管理命令 `BangBangHy2` / `hy2`）：**Hysteria 2** 体系（基于 QUIC/UDP），弱网/晚高峰高丢包环境下速度极快，支持端口跳跃与自动 UDP 缓冲区调优。
+- **[BangBangScript](./BangBangScript)**（命令 `BangBang` / `bangbang`）：**V2Ray** 体系（VMess / VLESS / Trojan / Shadowsocks / Socks），TCP/TLS 稳定兜底。
+- **[BangBangHy2](./BangBangHy2)**（命令 `BangBangHy2` / `hy2`）：**Hysteria 2** 体系（QUIC/UDP），弱网/晚高峰高丢包环境下极速传输，支持端口跳跃。
+- **[BangBangWarp](./BangBangWarp)**（命令 `BangBangWarp` / `bbwarp`）：**Cloudflare WARP** 本地 SOCKS5 代理模式，一键对接 V2Ray / Hysteria 2 实现 **Netflix / Disney+ / ChatGPT / Claude 流媒体解锁** 与 **全局防检测出站**（零断网风险、零第三方统计上报）。
 
 仓库地址：<https://github.com/Maxagl/V2rayScript.git>
 
@@ -117,12 +118,55 @@ bash <(curl -fsSL -H "Authorization: Bearer 你的GitHub_Token" https://raw.gith
 
 ---
 
-## 三、仓库目录结构
+## 三、BangBang WARP (`BangBangWarp`) — 流媒体解锁 & 防检测
+
+> 基于 Cloudflare 官方 `cloudflare-warp` 客户端的 **纯本地 SOCKS5 代理模式 (`127.0.0.1:40000`)**，不会接管 VPS 主网卡，绝不导致 SSH 失联或影响节点入站，且支持一键为 V2Ray / Hysteria 2 配置分流或全局防检测出站。
+
+### 新 VPS 一键安装
+
+**公开仓库模式：**
+
+```bash
+# 直接安装并启动本地 WARP 代理 (127.0.0.1:40000)
+bash <(curl -fsSL https://raw.githubusercontent.com/Maxagl/V2rayScript/main/BangBangWarp) install
+
+# 或打开交互式菜单
+bash <(curl -fsSL https://raw.githubusercontent.com/Maxagl/V2rayScript/main/BangBangWarp)
+```
+
+**私有仓库模式：**
+
+```bash
+bash <(curl -fsSL -H "Authorization: Bearer 你的GitHub_Token" https://raw.githubusercontent.com/Maxagl/V2rayScript/main/BangBangWarp) install
+```
+
+### 一键联动 V2Ray / Hysteria 2
+
+安装完 `BangBangWarp` 后，直接输入 `bbwarp` 打开菜单，或执行以下快捷命令：
+
+| 命令 | 说明 |
+| --- | --- |
+| `bbwarp` | 打开交互式 WARP 管理面板 |
+| `bbwarp status` | 查看 WARP 运行状态、出口 IP、地区及 Netflix / ChatGPT 解锁检测 |
+| `bbwarp v2ray-split` | **推荐**：仅让 V2Ray 的流媒体/AI（OpenAI/Claude/Gemini/Netflix/Disney+/Spotify/TikTok）走 WARP |
+| `bbwarp v2ray-global` | 让 V2Ray **所有对外出站**走 WARP（彻底隐藏 VPS 真实出口 IP、防出口检测） |
+| `bbwarp v2ray-off` | 关闭 V2Ray 的 WARP 出站，恢复直连 |
+| `bbwarp hy2-split` | **推荐**：仅让 Hysteria 2 的流媒体/AI 分流走 WARP |
+| `bbwarp hy2-global` | 让 Hysteria 2 **所有对外出站**走 WARP（隐藏 VPS 出口 IP） |
+| `bbwarp hy2-off` | 关闭 Hysteria 2 的 WARP 出站，恢复直连 |
+| `bbwarp refresh` | 重新注册并刷新 WARP 出口 IP（用于换 IP 尝试解锁流媒体） |
+| `bbwarp license` | 绑定 WARP+ License 密钥 |
+| `bbwarp uninstall` | 彻底卸载 WARP，并自动恢复 V2Ray / Hysteria 2 直连 |
+
+---
+
+## 四、仓库目录结构
 
 ```text
 .
 ├── BangBangScript    # V2Ray 一键安装入口脚本
 ├── BangBangHy2       # Hysteria 2 一键安装与管理脚本 (单文件自包含)
+├── BangBangWarp      # Cloudflare WARP 本地代理与解锁/防检测联动脚本
 ├── code.zip          # 优化后的 V2Ray 管理脚本包 (在线安装与更新自动拉取)
 ├── v2ray.sh          # V2Ray 管理命令入口
 ├── src/              # V2Ray 管理模块源码 (支持 git clone 后 -l 本地安装)
@@ -142,7 +186,7 @@ bash <(curl -fsSL -H "Authorization: Bearer 你的GitHub_Token" https://raw.gith
 
 ---
 
-## 四、新 VPS 常见避坑指南
+## 五、新 VPS 常见避坑指南
 
 1. **放行端口（最常见连不上的原因）**
    - **V2Ray** 通常使用 **TCP** 端口（mKCP/QUIC 为 UDP）；**Hysteria 2** 使用 **UDP** 端口（开启端口跳跃时需同时放行跳跃端口段，例如 `UDP 20000-25000`）。

@@ -1,0 +1,539 @@
+#!/bin/bash
+#
+# BangBangWarp - BangBang Cloudflare WARP 本地代理与分流管理脚本
+# 基于 Cloudflare 官方 cloudflare-warp (Proxy 模式)，零断网风险、零第三方统计上报
+# 支持一键对接 BangBang V2Ray 与 BangBang Hysteria 2 (流媒体/AI 分流或全局防检测出站)
+
+author="BangBang"
+brand="BangBang"
+script_ver="v1.0.0-BangBang"
+script_repo="${BANGBANG_SH_REPO:-Maxagl/V2rayScript}"
+script_branch="${BANGBANG_SH_BRANCH:-main}"
+
+# 路径与默认配置
+warp_dir="/etc/bangbang-warp"
+warp_conf="${warp_dir}/warp.conf"
+warp_cmd="/usr/local/bin/BangBangWarp"
+warp_cmd_lower="/usr/local/bin/bangbangwarp"
+warp_cmd_short="/usr/local/bin/bbwarp"
+
+v2ray_conf="/etc/v2ray/config.json"
+hy2_meta="/etc/hysteria/bangbang.conf"
+hy2_cmd="/usr/local/bin/BangBangHy2"
+
+WARP_PORT="40000"
+
+# 终端颜色
+red='\e[31m'
+green='\e[92m'
+yellow='\e[33m'
+cyan='\e[96m'
+none='\e[0m'
+
+_red() { echo -e "${red}$*${none}"; }
+_green() { echo -e "${green}$*${none}"; }
+_yellow() { echo -e "${yellow}$*${none}"; }
+_cyan() { echo -e "${cyan}$*${none}"; }
+_err() { echo -e "\n\e[41m错误!\e[0m $*\n" >&2; exit 1; }
+_warn() { echo -e "\n\e[43m\e[30m警告!\e[0m $*\n"; }
+
+pkg_cmd=""
+
+show_help() {
+    cat <<EOF
+${brand} WARP 本地代理与解锁管理脚本 (${script_ver}) by ${author}
+
+Usage: $0 [command]
+  (无参数)             打开交互式管理菜单
+  install              安装官方 Cloudflare WARP (本地 SOCKS5 代理模式)
+  status               查看 WARP 运行状态、出口 IP 与流媒体/AI 检测
+  v2ray-split          为 BangBang V2Ray 开启 WARP 流媒体/AI 分流出站
+  v2ray-global         为 BangBang V2Ray 开启 WARP 全局防检测出站
+  v2ray-off            关闭 BangBang V2Ray 的 WARP 出站 (恢复直连)
+  hy2-split            为 BangBang Hysteria 2 开启 WARP 流媒体/AI 分流出站
+  hy2-global           为 BangBang Hysteria 2 开启 WARP 全局防检测出站
+  hy2-off              关闭 BangBang Hysteria 2 的 WARP 出站 (恢复直连)
+  refresh              刷新 WARP 连接以尝试更换出口 IP
+  license              设置 WARP+ License 密钥
+  uninstall            彻底卸载 WARP 并自动恢复 V2Ray / Hysteria 2 直连
+  update-sh            更新 BangBangWarp 管理脚本
+  -h, --help           显示此帮助信息
+EOF
+    exit 0
+}
+
+check_env() {
+    if [[ ${EUID} -ne 0 ]]; then
+        _err "请使用 ${yellow}root${none} 用户运行 ${brand} WARP 脚本."
+    fi
+
+    pkg_cmd=$(type -P apt-get || type -P dnf || type -P yum || true)
+    if [[ -z ${pkg_cmd} ]]; then
+        _err "仅支持使用 apt-get / dnf / yum 的 Linux 系统 (Ubuntu / Debian / CentOS / Rocky / Alma)."
+    fi
+
+    if [[ -z $(type -P systemctl) ]]; then
+        _err "此系统缺少 systemctl."
+    fi
+
+    case "$(uname -m)" in
+    amd64 | x86_64 | aarch64 | arm64 | armv8*)
+        ;;
+    *)
+        _err "仅支持 64 位架构 (x86_64 / arm64)，当前架构: $(uname -m)"
+        ;;
+    esac
+}
+
+load_conf() {
+    if [[ -f ${warp_conf} ]]; then
+        # shellcheck disable=SC1090
+        source "${warp_conf}" 2>/dev/null || true
+    fi
+    [[ -z ${WARP_PORT:-} ]] && WARP_PORT="40000"
+}
+
+save_conf() {
+    mkdir -p "${warp_dir}"
+    cat >"${warp_conf}" <<EOF
+WARP_PORT="${WARP_PORT}"
+EOF
+    chmod 600 "${warp_conf}"
+}
+
+install_self_cmd() {
+    local self_path="${BASH_SOURCE[0]}"
+    if [[ -f ${self_path} && ${self_path} != "${warp_cmd}" ]]; then
+        cp -f "${self_path}" "${warp_cmd}"
+        chmod +x "${warp_cmd}"
+    elif [[ ! -f ${warp_cmd} ]]; then
+        curl -fsSL "https://raw.githubusercontent.com/${script_repo}/${script_branch}/BangBangWarp" -o "${warp_cmd}" 2>/dev/null && chmod +x "${warp_cmd}" || true
+    fi
+    if [[ -f ${warp_cmd} ]]; then
+        ln -sf "${warp_cmd}" "${warp_cmd_lower}"
+        ln -sf "${warp_cmd}" "${warp_cmd_short}"
+    fi
+}
+
+# 兼容新旧版本 warp-cli 命令格式
+warp_register() {
+    warp-cli --accept-tos registration new &>/dev/null \
+        || warp-cli --accept-tos register &>/dev/null \
+        || true
+}
+
+warp_set_proxy_mode() {
+    local port="$1"
+    (warp-cli --accept-tos mode proxy &>/dev/null || warp-cli --accept-tos set-mode proxy &>/dev/null) \
+        || _err "设置 WARP Proxy 模式失败，请检查 warp-svc 服务状态."
+    (warp-cli --accept-tos proxy port "${port}" &>/dev/null || warp-cli --accept-tos set-proxy-port "${port}" &>/dev/null) \
+        || _err "设置 WARP 本地端口 (${port}) 失败."
+}
+
+install_warp_pkg() {
+    if [[ -n $(type -P warp-cli) ]]; then
+        _green "检测到系统已安装 cloudflare-warp，跳过软件源配置."
+        return 0
+    fi
+
+    _yellow "正在配置 Cloudflare 官方软件源并安装 cloudflare-warp..."
+    if [[ ${pkg_cmd} == *apt-get ]]; then
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq &>/dev/null || true
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl gnupg ca-certificates lsb-release &>/dev/null || true
+
+        local codename=""
+        if [[ -f /etc/os-release ]]; then
+            # shellcheck disable=SC1091
+            source /etc/os-release
+            codename="${VERSION_CODENAME:-}"
+        fi
+        [[ -z ${codename} && -n $(type -P lsb_release) ]] && codename=$(lsb_release -cs 2>/dev/null || true)
+
+        # 官方仓库支持列表回退，防止过新发行版 codename 404
+        local supported_codenames="bullseye bookworm trixie focal jammy noble"
+        if [[ " ${supported_codenames} " != *" ${codename} "* ]]; then
+            if [[ ${ID:-} == "ubuntu" ]]; then
+                codename="noble"
+            else
+                codename="bookworm"
+            fi
+        fi
+
+        mkdir -p /usr/share/keyrings
+        curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg \
+            || _err "导入 Cloudflare GPG 公钥失败."
+        echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ ${codename} main" \
+            >/etc/apt/sources.list.d/cloudflare-client.list
+
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq &>/dev/null
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq cloudflare-warp \
+            || _err "安装 cloudflare-warp 失败，请检查网络连接或系统版本."
+    else
+        "${pkg_cmd}" install -y -q curl ca-certificates &>/dev/null || true
+        curl -fsSL https://pkg.cloudflareclient.com/cloudflare-warp-ascii.repo -o /etc/yum.repos.d/cloudflare-warp.repo \
+            || _err "下载 Cloudflare YUM 源配置失败."
+        "${pkg_cmd}" install -y -q cloudflare-warp \
+            || _err "安装 cloudflare-warp 失败."
+    fi
+}
+
+do_install() {
+    load_conf
+    _cyan "\n........... ${brand} WARP 安装脚本 (${script_ver}) ..........\n"
+
+    local input_port=""
+    if [[ -t 0 ]]; then
+        read -rp "设置 WARP 本地 SOCKS5 监听端口 [1024-65535] (回车默认 ${WARP_PORT}): " input_port
+        if [[ -n ${input_port} ]]; then
+            if [[ ${input_port} =~ ^[0-9]+$ && ${input_port} -ge 1024 && ${input_port} -le 65535 ]]; then
+                WARP_PORT="${input_port}"
+            else
+                _err "端口格式无效: ${input_port}"
+            fi
+        fi
+    fi
+
+    install_warp_pkg
+    systemctl enable --now warp-svc &>/dev/null
+    sleep 2
+
+    _yellow "正在注册 WARP 客户端并切换为纯本地 SOCKS5 代理模式 (127.0.0.1:${WARP_PORT})..."
+    warp_register
+    warp_set_proxy_mode "${WARP_PORT}"
+    warp-cli --accept-tos connect &>/dev/null || _err "连接 WARP 失败."
+
+    save_conf
+    install_self_cmd
+
+    # 等待代理就绪
+    local i=0
+    local ready=""
+    while [[ ${i} -lt 10 ]]; do
+        if curl -fsSL --max-time 4 -x "socks5h://127.0.0.1:${WARP_PORT}" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -Eq 'warp=(on|plus)'; then
+            ready=1
+            break
+        fi
+        sleep 1
+        ((i++))
+    done
+
+    if [[ -n ${ready} ]]; then
+        _green "\n${brand} WARP 本地代理已启动成功: socks5://127.0.0.1:${WARP_PORT}"
+        do_status
+        echo -e " 管理命令: 输入 ${cyan}BangBangWarp${none} (或 ${cyan}bbwarp${none}) 可一键为 V2Ray / Hysteria 2 配置分流或全局防检测.\n"
+    else
+        _warn "WARP 已安装但本地代理尚未连通，请稍后执行 bbwarp status 检查状态。"
+    fi
+}
+
+do_status() {
+    load_conf
+    echo
+    _cyan "================ ${brand} WARP 状态与解锁检测 ================"
+    if ! command -v warp-cli &>/dev/null; then
+        _red " WARP 状态 : 未安装"
+        _cyan "=============================================================="
+        echo
+        return 1
+    fi
+
+    local svc_state="stopped"
+    systemctl is-active --quiet warp-svc 2>/dev/null && svc_state="running"
+    echo -e " 服务状态  : $([[ ${svc_state} == "running" ]] && _green "running" || _red "stopped")"
+    echo -e " 本地代理  : ${green}socks5://127.0.0.1:${WARP_PORT}${none}"
+
+    local trace warp_flag warp_ip warp_loc
+    trace=$(curl -fsSL --max-time 8 -x "socks5h://127.0.0.1:${WARP_PORT}" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)
+    if [[ -n ${trace} ]]; then
+        warp_flag=$(awk -F= '/^warp=/{print $2; exit}' <<<"${trace}")
+        warp_ip=$(awk -F= '/^ip=/{print $2; exit}' <<<"${trace}")
+        warp_loc=$(awk -F= '/^loc=/{print $2; exit}' <<<"${trace}")
+        echo -e " WARP 通道 : ${green}${warp_flag:-unknown}${none}"
+        echo -e " 出口 IP   : ${green}${warp_ip:-未知}${none} (地区: ${yellow}${warp_loc:-未知}${none})"
+
+        # 流媒体 & AI 简易探测
+        local nf_code openai_code
+        nf_code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 8 -x "socks5h://127.0.0.1:${WARP_PORT}" "https://www.netflix.com/title/81280792" 2>/dev/null || echo "000")
+        case "${nf_code}" in
+        200) echo -e " Netflix   : ${green}支持完整解锁 (非自制剧可用)${none}" ;;
+        404) echo -e " Netflix   : ${yellow}仅解锁自制剧 (Originals)${none}" ;;
+        403) echo -e " Netflix   : ${red}当前出口 IP 被封锁 (可尝试刷新 IP)${none}" ;;
+        *)   echo -e " Netflix   : ${yellow}检测超时/未知 (HTTP ${nf_code})${none}" ;;
+        esac
+
+        openai_code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 8 -x "socks5h://127.0.0.1:${WARP_PORT}" "https://chatgpt.com/" 2>/dev/null || echo "000")
+        if [[ ${openai_code} == "200" || ${openai_code} == "301" || ${openai_code} == "302" || ${openai_code} == "307" ]]; then
+            echo -e " ChatGPT   : ${green}可正常访问 (HTTP ${openai_code})${none}"
+        else
+            echo -e " ChatGPT   : ${yellow}返回 HTTP ${openai_code} (可能受限或触发挑战)${none}"
+        fi
+    else
+        _red " WARP 通道 : 无法通过 127.0.0.1:${WARP_PORT} 连接外部网络"
+    fi
+
+    # 检查 V2Ray 与 Hysteria 2 对接状态
+    if [[ -f ${v2ray_conf} ]] && command -v jq &>/dev/null; then
+        local v2_mode="直连 (未启用 WARP)"
+        if jq -e '.routing.rules[]? | select(.marktag=="bangbang_warp_global")' "${v2ray_conf}" &>/dev/null; then
+            v2_mode="${green}全局 WARP 出站 (防检测)${none}"
+        elif jq -e '.routing.rules[]? | select(.marktag=="bangbang_warp_split")' "${v2ray_conf}" &>/dev/null; then
+            v2_mode="${green}流媒体/AI 分流 WARP 出站${none}"
+        fi
+        echo -e " V2Ray联动 : ${v2_mode}"
+    fi
+
+    if [[ -f ${hy2_meta} ]]; then
+        local hy_mode="off"
+        hy_mode=$(awk -F= '/^HY_WARP_MODE=/{gsub(/"/,"",$2); print $2; exit}' "${hy2_meta}" 2>/dev/null || echo "off")
+        case "${hy_mode}" in
+        split)  echo -e " Hy2  联动 : ${green}流媒体/AI 分流 WARP 出站${none}" ;;
+        global) echo -e " Hy2  联动 : ${green}全局 WARP 出站 (防检测)${none}" ;;
+        *)      echo -e " Hy2  联动 : 直连 (未启用 WARP)" ;;
+        esac
+    fi
+
+    _cyan "=============================================================="
+    echo
+}
+
+# 配置 BangBang V2Ray 出站对接 (mode: split | global | off)
+configure_v2ray_warp() {
+    local mode="$1"
+    load_conf
+    if [[ ! -f ${v2ray_conf} ]]; then
+        _err "未检测到 V2Ray 配置文件 (${v2ray_conf})，请先安装 BangBangScript."
+    fi
+    if ! command -v jq &>/dev/null; then
+        _err "缺少 jq 工具，无法修改 ${v2ray_conf}."
+    fi
+
+    local updated=""
+    case "${mode}" in
+    off)
+        updated=$(jq '
+            .outbounds = ([.outbounds[]? | select(.tag != "warp")]) |
+            .routing.rules = ([.routing.rules[]? | select(.marktag != "bangbang_warp_split" and .marktag != "bangbang_warp_global")])
+        ' "${v2ray_conf}") || _err "jq 处理 V2Ray 配置失败."
+        ;;
+    split)
+        updated=$(jq --argjson port "${WARP_PORT}" '
+            .outbounds = ([.outbounds[]? | select(.tag != "warp")] + [{
+                tag: "warp",
+                protocol: "socks",
+                settings: { servers: [{ address: "127.0.0.1", port: $port }] }
+            }]) |
+            .routing.rules = ([.routing.rules[]? | select(.marktag != "bangbang_warp_split" and .marktag != "bangbang_warp_global" and .marktag != "fix_openai")] + [{
+                type: "field",
+                marktag: "bangbang_warp_split",
+                domain: [
+                    "geosite:openai",
+                    "domain:openai.com",
+                    "domain:chatgpt.com",
+                    "domain:oaistatic.com",
+                    "domain:oaiusercontent.com",
+                    "domain:anthropic.com",
+                    "domain:claude.ai",
+                    "domain:gemini.google.com",
+                    "domain:generativelanguage.googleapis.com",
+                    "geosite:netflix",
+                    "domain:netflix.com",
+                    "domain:nflxvideo.net",
+                    "geosite:disney",
+                    "domain:disneyplus.com",
+                    "domain:spotify.com",
+                    "domain:tiktok.com"
+                ],
+                outboundTag: "warp"
+            }])
+        ' "${v2ray_conf}") || _err "jq 处理 V2Ray 分流配置失败."
+        ;;
+    global)
+        updated=$(jq --argjson port "${WARP_PORT}" '
+            .outbounds = ([.outbounds[]? | select(.tag != "warp")] + [{
+                tag: "warp",
+                protocol: "socks",
+                settings: { servers: [{ address: "127.0.0.1", port: $port }] }
+            }]) |
+            .routing.rules = ([.routing.rules[]? | select(.marktag != "bangbang_warp_split" and .marktag != "bangbang_warp_global" and .marktag != "fix_openai")] + [{
+                type: "field",
+                marktag: "bangbang_warp_global",
+                network: "tcp,udp",
+                outboundTag: "warp"
+            }])
+        ' "${v2ray_conf}") || _err "jq 处理 V2Ray 全局配置失败."
+        ;;
+    esac
+
+    if [[ -n ${updated} ]]; then
+        printf '%s\n' "${updated}" >"${v2ray_conf}.tmp" && mv -f "${v2ray_conf}.tmp" "${v2ray_conf}"
+        systemctl restart v2ray &>/dev/null || true
+        _green "已更新 BangBang V2Ray WARP 出站模式为: ${mode} (已重启 v2ray)."
+    fi
+}
+
+# 配置 BangBang Hysteria 2 出站对接 (mode: split | global | off)
+configure_hy2_warp() {
+    local mode="$1"
+    load_conf
+    if [[ ! -f ${hy2_meta} ]]; then
+        _err "未检测到 Hysteria 2 配置 (${hy2_meta})，请先安装 BangBangHy2."
+    fi
+
+    sed -i -e '/^HY_WARP_MODE=/d' -e '/^HY_WARP_PORT=/d' "${hy2_meta}"
+    echo "HY_WARP_MODE=\"${mode}\"" >>"${hy2_meta}"
+    echo "HY_WARP_PORT=\"${WARP_PORT}\"" >>"${hy2_meta}"
+
+    if [[ -x ${hy2_cmd} ]]; then
+        "${hy2_cmd}" reload-config || _err "重新渲染 Hysteria 2 配置失败."
+        _green "已更新 BangBang Hysteria 2 WARP 出站模式为: ${mode} (已重启 hysteria-server)."
+    else
+        _warn "已写入元数据，请执行 BangBangHy2 reload-config 使 Hysteria 2 配置生效."
+    fi
+}
+
+do_refresh_ip() {
+    load_conf
+    command -v warp-cli &>/dev/null || _err "未安装 cloudflare-warp."
+    _yellow "正在断开并重新注册 WARP 以刷新出口 IP..."
+    warp-cli --accept-tos disconnect &>/dev/null || true
+    warp-cli --accept-tos registration delete &>/dev/null || true
+    warp_register
+    warp_set_proxy_mode "${WARP_PORT}"
+    warp-cli --accept-tos connect &>/dev/null || _err "重连 WARP 失败."
+    sleep 3
+    do_status
+}
+
+do_set_license() {
+    command -v warp-cli &>/dev/null || _err "未安装 cloudflare-warp."
+    local key
+    read -rp "请输入 WARP+ License 密钥: " key
+    [[ -z ${key} ]] && _err "密钥不能为空."
+    (warp-cli --accept-tos registration license "${key}" || warp-cli --accept-tos set-license "${key}") \
+        || _err "设置 WARP+ License 失败，请检查密钥是否有效."
+    warp-cli --accept-tos disconnect &>/dev/null || true
+    warp-cli --accept-tos connect &>/dev/null || true
+    sleep 2
+    _green "WARP+ 密钥已应用!"
+    do_status
+}
+
+do_uninstall() {
+    local confirm
+    read -rp "确认卸载 ${brand} WARP 并恢复 V2Ray / Hysteria 2 为直连模式? [y/N]: " confirm
+    [[ ${confirm,,} != "y" ]] && { _yellow "已取消卸载."; return 0; }
+
+    # 先清理下游代理对接，避免卸载后出站指向失效的 127.0.0.1:40000
+    [[ -f ${v2ray_conf} ]] && configure_v2ray_warp off &>/dev/null || true
+    [[ -f ${hy2_meta} ]] && configure_hy2_warp off &>/dev/null || true
+
+    if command -v warp-cli &>/dev/null; then
+        warp-cli --accept-tos disconnect &>/dev/null || true
+    fi
+    systemctl stop warp-svc &>/dev/null || true
+    systemctl disable warp-svc &>/dev/null || true
+
+    if [[ ${pkg_cmd} == *apt-get ]]; then
+        DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq cloudflare-warp &>/dev/null || true
+        rm -f /etc/apt/sources.list.d/cloudflare-client.list /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+    else
+        "${pkg_cmd}" remove -y -q cloudflare-warp &>/dev/null || true
+        rm -f /etc/yum.repos.d/cloudflare-warp.repo
+    fi
+
+    rm -rf "${warp_dir}" "${warp_cmd}" "${warp_cmd_lower}" "${warp_cmd_short}"
+    _green "${brand} WARP 已彻底卸载，V2Ray / Hysteria 2 已自动恢复直连!"
+}
+
+do_update_sh() {
+    local url="https://raw.githubusercontent.com/${script_repo}/${script_branch}/BangBangWarp?t=$(date +%s)"
+    local tmpsh
+    tmpsh=$(mktemp -t "${brand}-warpsh.XXXXXX")
+    _yellow "正在更新 BangBangWarp 管理脚本..."
+    if curl -fsSL "${url}" -o "${tmpsh}" && bash -n "${tmpsh}" 2>/dev/null; then
+        mv -f "${tmpsh}" "${warp_cmd}"
+        chmod +x "${warp_cmd}"
+        ln -sf "${warp_cmd}" "${warp_cmd_lower}"
+        ln -sf "${warp_cmd}" "${warp_cmd_short}"
+        _green "BangBangWarp 脚本更新成功!"
+    else
+        rm -f "${tmpsh}"
+        _err "更新 BangBangWarp 脚本失败."
+    fi
+}
+
+show_menu() {
+    load_conf
+    [[ -t 1 && -n ${TERM:-} ]] && clear
+    local state_str="${red}未安装/已停止${none}"
+    systemctl is-active --quiet warp-svc 2>/dev/null && state_str="${green}running (127.0.0.1:${WARP_PORT})${none}"
+
+    echo "============================================================="
+    echo -e "      ${cyan}${brand} WARP 流媒体解锁 & 防检测面板${none} (${script_ver})"
+    echo -e "      运行状态: ${state_str}"
+    echo "============================================================="
+    echo -e " ${green}1.${none} 安装 Cloudflare WARP (安全本地 SOCKS5 代理模式)"
+    echo -e " ${green}2.${none} 查看 WARP 状态 / 出口 IP / 流媒体与 ChatGPT 解锁检测"
+    echo " -------------------------------------------------------------"
+    echo -e " ${green}3.${none} V2Ray 联动: ${cyan}流媒体 & AI 分流走 WARP${none} (推荐)"
+    echo -e " ${green}4.${none} V2Ray 联动: ${yellow}全局出站走 WARP${none} (彻底隐藏 VPS 出口 IP)"
+    echo -e " ${green}5.${none} V2Ray 联动: 关闭 WARP (恢复直连)"
+    echo " -------------------------------------------------------------"
+    echo -e " ${green}6.${none} Hysteria 2 联动: ${cyan}流媒体 & AI 分流走 WARP${none} (推荐)"
+    echo -e " ${green}7.${none} Hysteria 2 联动: ${yellow}全局出站走 WARP${none} (彻底隐藏 VPS 出口 IP)"
+    echo -e " ${green}8.${none} Hysteria 2 联动: 关闭 WARP (恢复直连)"
+    echo " -------------------------------------------------------------"
+    echo -e " ${green}9.${none} 刷新 WARP 出口 IP (换 IP 尝试解锁)"
+    echo -e " ${green}10.${none} 绑定 WARP+ License 密钥"
+    echo -e " ${green}11.${none} 更新 BangBangWarp 脚本"
+    echo -e " ${red}12.${none} 彻底卸载 WARP (自动恢复 V2Ray / Hy2 直连)"
+    echo -e " ${green}0.${none} 退出"
+    echo
+    local choice
+    read -rp "请输入选项 [0-12]: " choice
+    case "${choice}" in
+    1)  do_install ;;
+    2)  do_status ;;
+    3)  configure_v2ray_warp split ;;
+    4)  configure_v2ray_warp global ;;
+    5)  configure_v2ray_warp off ;;
+    6)  configure_hy2_warp split ;;
+    7)  configure_hy2_warp global ;;
+    8)  configure_hy2_warp off ;;
+    9)  do_refresh_ip ;;
+    10) do_set_license ;;
+    11) do_update_sh ;;
+    12) do_uninstall ;;
+    0 | "") exit 0 ;;
+    *)  _red "无效选项." ;;
+    esac
+}
+
+main() {
+    case "${1:-}" in
+    -h | --help)
+        show_help
+        ;;
+    esac
+
+    check_env
+
+    case "${1:-}" in
+    "")            show_menu ;;
+    install)       do_install ;;
+    status)        do_status ;;
+    v2ray-split)   configure_v2ray_warp split ;;
+    v2ray-global)  configure_v2ray_warp global ;;
+    v2ray-off)     configure_v2ray_warp off ;;
+    hy2-split)     configure_hy2_warp split ;;
+    hy2-global)    configure_hy2_warp global ;;
+    hy2-off)       configure_hy2_warp off ;;
+    refresh)       do_refresh_ip ;;
+    license)       do_set_license ;;
+    uninstall)     do_uninstall ;;
+    update-sh)     do_update_sh ;;
+    *)             _err "未知命令: $1，请使用 $0 -h 查看帮助." ;;
+    esac
+}
+
+main "$@"
