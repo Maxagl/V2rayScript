@@ -49,8 +49,10 @@ is_sh_bin="/usr/local/bin/${is_core}"
 is_brand_bin="/usr/local/bin/${brand}"
 is_brand_bin_lower="/usr/local/bin/${brand,,}"
 is_sh_dir="${is_core_dir}/sh"
-# 上游管理脚本仓库 (默认指向可用 release 源，可通过 -r/--repo 或环境变量 BANGBANG_SH_REPO 覆盖)
-is_sh_repo="${BANGBANG_SH_REPO:-233boy/v2ray}"
+# 默认使用当前仓库的 code.zip (可通过 -r/--repo 或环境变量 BANGBANG_SH_REPO 覆盖)
+is_sh_repo="${BANGBANG_SH_REPO:-Maxagl/V2rayScript}"
+is_sh_branch="${BANGBANG_SH_BRANCH:-main}"
+gh_token="${BANGBANG_TOKEN:-${GITHUB_TOKEN:-}}"
 is_pkg="wget unzip"
 is_config_json="${is_core_dir}/config.json"
 
@@ -139,12 +141,13 @@ show_help() {
     cat <<EOF
 ${brand} 安装脚本 (BangBangScript) by ${author}
 
-Usage: $0 [-f <path> | -l | -p <addr> | -v <ver> | -r <owner/repo> | -h]
+Usage: $0 [-f <path> | -l | -p <addr> | -v <ver> | -r <owner/repo> | -t <token> | -h]
   -f, --core-file <path>          自定义 ${brand} 内核压缩包路径, e.g., -f /root/${is_core}-linux-64.zip
   -l, --local-install             从当前目录本地安装管理脚本
   -p, --proxy <addr>              使用代理下载, e.g., -p http://127.0.0.1:2333 或 -p socks5://127.0.0.1:2333
   -v, --core-version <ver>        自定义 ${brand} 内核版本, e.g., -v v5.4.1
   -r, --repo <owner/repo>         自定义管理脚本 GitHub 仓库 (默认: ${is_sh_repo})
+  -t, --token <token>             私有 GitHub 仓库访问 Token (也可通过环境变量 GITHUB_TOKEN 传入)
   -h, --help                      显示此帮助界面
 EOF
     exit 0
@@ -249,9 +252,11 @@ install_pkg() {
 }
 
 # 统一下载函数 (自动支持 HTTP/HTTPS/SOCKS5 代理，优先在 SOCKS 场景使用 curl)
+# 第 3 个可选参数 use_auth=1 时附加 GitHub Token (仅用于拉取管理脚本仓库)
 fetch_file() {
     local url="$1"
     local out="$2"
+    local use_auth="${3:-}"
     local use_curl=""
 
     if [[ ${proxy} == socks* ]]; then
@@ -266,9 +271,12 @@ fetch_file() {
         fi
         local curl_args=(-fSL --connect-timeout 15 --max-time 300 --retry 3 --retry-delay 2 -o "${out}")
         [[ -n ${proxy} ]] && curl_args+=(-x "${proxy}")
+        [[ -n ${use_auth} && -n ${gh_token} ]] && curl_args+=(-H "Authorization: Bearer ${gh_token}")
         curl "${curl_args[@]}" "${url}" &>/dev/null
     else
-        _wget -t 3 --retry-connrefused -q "${url}" -O "${out}"
+        local wget_args=(-t 3 --retry-connrefused -q)
+        [[ -n ${use_auth} && -n ${gh_token} ]] && wget_args+=(--header="Authorization: Bearer ${gh_token}")
+        _wget "${wget_args[@]}" "${url}" -O "${out}"
     fi
 }
 
@@ -306,7 +314,8 @@ download() {
         is_ok="${is_core_ok}"
         ;;
     sh)
-        link="https://github.com/${is_sh_repo}/releases/latest/download/code.zip"
+        link="https://raw.githubusercontent.com/${is_sh_repo}/${is_sh_branch}/code.zip"
+        fallback_link="https://github.com/${is_sh_repo}/releases/latest/download/code.zip"
         name="${brand} 管理脚本"
         tmpfile="${tmpsh}"
         is_ok="${is_sh_ok}"
@@ -323,15 +332,18 @@ download() {
         ;;
     esac
 
+    local use_auth=""
+    [[ ${target} == "sh" ]] && use_auth=1
+
     msg warn "下载 ${name} > ${link}"
-    if fetch_file "${link}" "${tmpfile}" && [[ -s ${tmpfile} ]]; then
+    if fetch_file "${link}" "${tmpfile}" "${use_auth}" && [[ -s ${tmpfile} ]]; then
         mv -f "${tmpfile}" "${is_ok}"
         return 0
     fi
 
     if [[ -n ${fallback_link} ]]; then
         msg warn "主链接失败，尝试备用链接下载 ${name} > ${fallback_link}"
-        if fetch_file "${fallback_link}" "${tmpfile}" && [[ -s ${tmpfile} ]]; then
+        if fetch_file "${fallback_link}" "${tmpfile}" "${use_auth}" && [[ -s ${tmpfile} ]]; then
             mv -f "${tmpfile}" "${is_ok}"
             return 0
         fi
@@ -450,6 +462,13 @@ pass_args() {
                 err "($1) 缺少有效的 GitHub 仓库参数, 正确使用示例: [$1 owner/repo]"
             fi
             is_sh_repo="$2"
+            shift 2
+            ;;
+        -t | --token)
+            if [[ $# -lt 2 || -z $2 ]]; then
+                err "($1) 缺少 Token 参数, 正确使用示例: [$1 github_pat_xxx]"
+            fi
+            gh_token="$2"
             shift 2
             ;;
         -h | --help)
