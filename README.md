@@ -1,8 +1,9 @@
-# BangBangScript
+# BangBang VPS 脚本工具箱 (V2Ray + Hysteria 2)
 
-自托管、零广告、深度优化的 **BangBang (V2Ray)** 一键部署与管理脚本套件。
+自托管、零广告、深度优化的 **BangBang** 一键部署套件，同时提供两套互相独立、可在同一台 VPS 上并存互补的代理服务：
 
-仓库内同时提供入口安装脚本 `BangBangScript`、预打包的 `code.zip` 以及完整源码 `v2ray.sh` / `src/*.sh`，安装、更新、重装全部直接指向当前仓库，不依赖第三方管理脚本源。
+- **[BangBangScript](./BangBangScript)**（管理命令 `BangBang` / `bangbang`）：**V2Ray** 体系（VMess / VLESS / Trojan / Shadowsocks / Socks），TCP/TLS 稳定兜底。
+- **[BangBangHy2](./BangBangHy2)**（管理命令 `BangBangHy2` / `hy2`）：**Hysteria 2** 体系（基于 QUIC/UDP），弱网/晚高峰高丢包环境下速度极快，支持端口跳跃与自动 UDP 缓冲区调优。
 
 仓库地址：<https://github.com/Maxagl/V2rayScript.git>
 
@@ -12,57 +13,25 @@
 
 - **操作系统**：Ubuntu / Debian / CentOS / Rocky Linux / AlmaLinux（需支持 `apt-get`、`dnf` 或 `yum` 及 `systemd`）
 - **系统架构**：64 位（`x86_64` / `amd64` / `arm64` / `aarch64`）
-- **执行权限**：`root` 用户
+- **执行权限**：`root` 用户（非 root 先执行 `sudo -i`）
 
 ---
 
-## 新 VPS 快速上手
+## 一、BangBang V2Ray (`BangBangScript`)
 
-### 1. 切换到 `root` 用户
+### 新 VPS 一键安装
 
-SSH 登录新 VPS 后，如果当前不是 `root` 用户，先执行：
-
-```bash
-sudo -i
-```
-
-### 2. 一键安装（公开仓库模式）
-
-如果仓库已设为 **Public**，根据 VPS 预装的工具任选以下一种命令执行：
-
-**方式一：使用 `curl` 一键安装（推荐）**
+**公开仓库模式（推荐 `curl` 或 `wget` 任选其一）：**
 
 ```bash
+# curl 一键安装
 bash <(curl -fsSL https://raw.githubusercontent.com/Maxagl/V2rayScript/main/BangBangScript)
-```
 
-**方式二：使用 `wget` 一键安装**
-
-```bash
+# wget 一键安装
 bash <(wget -qO- https://raw.githubusercontent.com/Maxagl/V2rayScript/main/BangBangScript)
 ```
 
-**方式三：先下载再运行（方便附加自定义参数）**
-
-```bash
-wget -O BangBangScript https://raw.githubusercontent.com/Maxagl/V2rayScript/main/BangBangScript
-chmod +x BangBangScript
-./BangBangScript
-```
-
-**方式四：Git 克隆后本地安装（无需再次下载 `code.zip`）**
-
-```bash
-git clone https://github.com/Maxagl/V2rayScript.git
-cd V2rayScript
-bash BangBangScript -l
-```
-
----
-
-### 3. 一键安装（私有仓库模式 / 带锁仓库）
-
-如果仓库保持 **Private**，需先在 GitHub 生成一个仅限本仓库 **Contents: Read-only** 权限的 Fine-grained Personal Access Token，再在新 VPS 上执行（脚本会自动使用该 Token 下载私有仓库内的 `code.zip`）：
+**私有仓库模式（仓库带锁时使用 GitHub Fine-grained Token，`Contents: Read-only`）：**
 
 ```bash
 export GITHUB_TOKEN="你的GitHub_Token"
@@ -70,19 +39,15 @@ bash <(curl -fsSL -H "Authorization: Bearer ${GITHUB_TOKEN}" https://raw.githubu
 unset GITHUB_TOKEN
 ```
 
-或者通过 `git clone` 本地安装：
+**Git 克隆后本地安装（无需额外下载 `code.zip`）：**
 
 ```bash
-git clone https://你的GitHub_Token@github.com/Maxagl/V2rayScript.git
+git clone https://github.com/Maxagl/V2rayScript.git
 cd V2rayScript
 bash BangBangScript -l
 ```
 
-> 安装过程会自动检测依赖（`wget`、`unzip`、`jq`）、开启 NTP 时间同步、探测服务器公网 IP、注册 `BangBang Service` systemd 服务，并生成一个默认 TCP 节点配置与导入链接。
-
----
-
-## 安装脚本参数
+### V2Ray 安装参数
 
 ```text
 Usage: BangBangScript [-f <path> | -l | -p <addr> | -v <ver> | -r <owner/repo> | -t <token> | -h]
@@ -95,71 +60,81 @@ Usage: BangBangScript [-f <path> | -l | -p <addr> | -v <ver> | -r <owner/repo> |
   -h, --help                      查看帮助信息
 ```
 
-常用带参示例：
+### V2Ray 常用管理命令
 
-```bash
-# 查看帮助
-bash <(curl -fsSL https://raw.githubusercontent.com/Maxagl/V2rayScript/main/BangBangScript) -h
-
-# 指定内核版本安装
-bash <(curl -fsSL https://raw.githubusercontent.com/Maxagl/V2rayScript/main/BangBangScript) -v v5.4.1
-
-# 通过 SOCKS5 / HTTP 代理下载安装（公网 IP 探测仍强制直连，不会误取代理出口 IP）
-bash <(curl -fsSL https://raw.githubusercontent.com/Maxagl/V2rayScript/main/BangBangScript) -p socks5://127.0.0.1:2333
-
-# 使用本地已上传的内核压缩包安装
-./BangBangScript -f /root/v2ray-linux-64.zip
-```
-
----
-
-## 安装后常用管理命令
-
-安装完成后，直接在终端输入 `BangBang`（或 `bangbang`）即可打开交互式管理菜单：
-
-```bash
-BangBang
-```
-
-常用快捷子命令：
+安装完成后直接输入 `BangBang`（或 `bangbang`）：
 
 | 命令 | 说明 |
 | --- | --- |
 | `BangBang` | 打开交互式管理主菜单 |
-| `BangBang info` | 查看当前节点配置详情 |
-| `BangBang url` | 输出节点分享链接（备注前缀已统一为 `BangBang-`） |
-| `BangBang qr` | 输出节点二维码 |
-| `BangBang add` | 添加新配置（VMess / VLESS / Trojan / Shadowsocks / Socks 等） |
-| `BangBang change` | 修改现有配置的端口、协议、域名、UUID 等 |
-| `BangBang del` | 删除指定配置 |
-| `BangBang status` | 查看运行状态 |
-| `BangBang start` / `stop` / `restart` | 启动 / 停止 / 重启服务 |
-| `BangBang bbr` | 一键开启系统 BBR 网络加速（自动校验是否真正生效） |
+| `BangBang info` / `url` / `qr` | 查看节点配置 / 分享链接 / 二维码 |
+| `BangBang add` / `change` / `del` | 添加 / 修改 / 删除节点配置 |
+| `BangBang status` / `start` / `stop` / `restart` | 查看状态 / 启动 / 停止 / 重启 |
+| `BangBang bbr` | 一键开启并校验 BBR 加速（安装时也会自动尝试开启） |
+| `BangBang update sh` / `BangBang update sh -f` | 更新管理脚本（`-f` 强制拉取最新版） |
 | `BangBang update core` | 更新 V2Ray 内核 |
-| `BangBang update sh` | 从当前仓库拉取最新 `code.zip` 更新管理脚本 |
-| `BangBang log` / `BangBang logerr` | 查看访问日志 / 错误日志 |
-| `BangBang reinstall` | 重装脚本 |
-| `BangBang uninstall` | 彻底卸载 BangBang 服务、命令与配置 |
+| `BangBang fix-config.json` | 重新生成优化版 `config.json`（保留现有节点不变） |
+| `BangBang log` / `logerr` | 查看访问日志 / 错误日志 |
+| `BangBang reinstall` / `uninstall` | 重装 / 彻底卸载 |
 
 ---
 
-## 仓库目录结构
+## 二、BangBang Hysteria 2 (`BangBangHy2`)
+
+> 适合晚高峰丢包、高延迟线路；与 V2Ray 路径、服务、端口完全隔离，可在同一台 VPS 上双装。
+
+### 新 VPS 一键安装
+
+**公开仓库模式：**
+
+```bash
+# 打开交互式菜单（选 1 安装）
+bash <(curl -fsSL https://raw.githubusercontent.com/Maxagl/V2rayScript/main/BangBangHy2)
+
+# 或直接执行安装
+bash <(curl -fsSL https://raw.githubusercontent.com/Maxagl/V2rayScript/main/BangBangHy2) install
+```
+
+**私有仓库模式：**
+
+```bash
+bash <(curl -fsSL -H "Authorization: Bearer 你的GitHub_Token" https://raw.githubusercontent.com/Maxagl/V2rayScript/main/BangBangHy2) install
+```
+
+### Hysteria 2 常用管理命令
+
+安装完成后会自动注册全局命令 `BangBangHy2`（简写 `hy2`）：
+
+| 命令 | 说明 |
+| --- | --- |
+| `BangBangHy2` 或 `hy2` | 打开交互式管理面板（修改端口/端口跳跃/密码/证书/伪装站） |
+| `hy2 info` / `url` / `qr` | 查看节点详情 / `hysteria2://` 分享链接 / 二维码 |
+| `hy2 status` / `start` / `stop` / `restart` | 查看状态 / 启动 / 停止 / 重启服务 |
+| `hy2 log` | 查看 Hysteria 2 实时日志 |
+| `hy2 update` | 从官方仓库更新 Hysteria 2 内核 |
+| `hy2 update-sh` | 更新 `BangBangHy2` 管理脚本 |
+| `hy2 uninstall` | 彻底卸载（仅清理本脚本的端口跳跃规则，不误删其他防火墙规则） |
+
+---
+
+## 三、仓库目录结构
 
 ```text
 .
-├── BangBangScript    # 一键安装入口脚本
-├── code.zip          # 优化并打包好的完整管理脚本包 (在线安装自动拉取)
-├── v2ray.sh          # 管理命令入口脚本
-├── src/              # 管理脚本全部模块源码 (支持 git clone 后 -l 本地安装)
+├── BangBangScript    # V2Ray 一键安装入口脚本
+├── BangBangHy2       # Hysteria 2 一键安装与管理脚本 (单文件自包含)
+├── code.zip          # 优化后的 V2Ray 管理脚本包 (在线安装与更新自动拉取)
+├── v2ray.sh          # V2Ray 管理命令入口
+├── src/              # V2Ray 管理模块源码 (支持 git clone 后 -l 本地安装)
 │   ├── init.sh       # 运行期环境与版本初始化
-│   ├── core.sh       # 主菜单与节点配置管理核心
-│   ├── download.sh   # 内核、管理脚本、规则文件与 Caddy 下载模块
+│   ├── core.sh       # 主菜单与节点配置核心 (稳定超时策略/公共DNS/无广告)
+│   ├── download.sh   # 内核、脚本、规则与 Caddy 下载模块 (防 CDN 缓存)
 │   ├── systemd.sh    # systemd 服务注册模块
 │   ├── bbr.sh        # BBR 加速启用与校验模块
 │   ├── caddy.sh      # Caddy 自动 TLS 配置模块
 │   ├── dns.sh        # DNS 配置模块 (原子写入)
-│   ├── log.sh        # 日志级别管理模块 (原子写入)
-│   ├── help.sh       # 帮助与关于信息模块
+│   ├── log.sh        # 日志管理模块 (原子写入)
+│   ├── help.sh       # 帮助信息模块
 │   └── old.sh        # 旧版配置兼容迁移模块
 ├── LICENSE           # GPL-3.0 开源协议
 └── README.md         # 使用说明文档
@@ -167,24 +142,31 @@ BangBang
 
 ---
 
-## 新 VPS 常见避坑提示
+## 四、新 VPS 常见避坑指南
 
 1. **放行端口（最常见连不上的原因）**
-   - 如果云厂商控制台有「安全组 / 防火墙」（如 AWS、GCP、Azure、Oracle Cloud、阿里云、腾讯云等），请务必放行节点所使用的端口（TCP/UDP）。
-   - 如果系统内部开启了防火墙，请放行对应端口（把 `<端口>` 替换为实际端口）：
+   - **V2Ray** 通常使用 **TCP** 端口（mKCP/QUIC 为 UDP）；**Hysteria 2** 使用 **UDP** 端口（开启端口跳跃时需同时放行跳跃端口段，例如 `UDP 20000-25000`）。
+   - 云厂商控制台安全组（AWS / GCP / Oracle / 阿里云 / 腾讯云等）和系统防火墙均需放行对应协议与端口：
      ```bash
      # Ubuntu / Debian (UFW)
      ufw allow <端口>/tcp
      ufw allow <端口>/udp
+     # 如 Hysteria 2 开启了端口跳跃范围 (示例 20000-25000):
+     ufw allow 20000:25000/udp
 
      # CentOS / Rocky / Alma (firewalld)
      firewall-cmd --permanent --add-port=<端口>/tcp
      firewall-cmd --permanent --add-port=<端口>/udp
+     firewall-cmd --permanent --add-port=20000-25000/udp
      firewall-cmd --reload
      ```
-2. **开启 BBR 加速**
-   - 安装完成后建议执行一次 `BangBang bbr`，可显著改善跨国网络丢包与延迟。
-3. **系统时间校验**
-   - VMess 协议要求客户端与服务端时间误差在 90 秒以内；安装脚本会自动尝试开启 `timedatectl set-ntp true`，如系统不支持请手动校时。
-4. **私有仓库与在线更新**
-   - 如果仓库保持私有，在线执行 `BangBang update sh` 时同样需要提供访问权限；如改公开仓库，则所有一键安装与在线更新均可免密直接执行。
+2. **客户端速度慢排查要点**
+   - 确认客户端使用 **绕过大陆 / 规则分流模式**，关闭不必要的 **Mux 多路复用**；
+   - 校对本机系统时间（VMess 要求时间误差 < 90 秒）；
+   - 晚高峰或运营商限速严重时，优先切换使用 **Hysteria 2（`hy2`）** 并开启 **端口跳跃**。
+3. **旧版 VPS 强制升级脚本**
+   - 如果此前装过旧版本且 `BangBang update sh` 提示已是最新，可直接执行：
+     ```bash
+     BangBang update sh -f
+     BangBang fix-config.json
+     ```

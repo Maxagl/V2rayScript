@@ -1689,21 +1689,34 @@ update() {
         is_update_repo=$is_caddy_repo
         ;;
     *)
-        err "无法识别 ($1), 请使用: ${brand:-BangBang} update [core | sh | caddy] [ver]"
+        err "无法识别 ($1), 请使用: ${brand:-BangBang} update [core | sh | caddy] [ver | -f]"
         ;;
     esac
-    [[ $2 ]] && is_new_ver=v${2#[vV]}
-    [[ $is_run_ver == $is_new_ver ]] && {
+    local is_force_update=""
+    if [[ ${2:-} == "-f" || ${2:-} == "force" ]]; then
+        is_force_update=1
+    elif [[ -n ${2:-} ]]; then
+        is_new_ver=v${2#[vV]}
+    fi
+    [[ ! $is_force_update && $is_run_ver == $is_new_ver ]] && {
         msg "\n自定义版本和当前 $is_show_name 版本一样, 无需更新.\n"
         exit
     }
     load download.sh
-    if [[ $is_new_ver ]]; then
+    if [[ $is_force_update ]]; then
+        msg "\n正在强制拉取最新 $is_show_name...\n"
+        if [[ $is_update_name == "sh" ]]; then
+            is_new_ver="force"
+        else
+            get_latest_version $is_update_name
+            is_new_ver=$latest_ver
+        fi
+    elif [[ $is_new_ver ]]; then
         msg "\n使用自定义版本更新 $is_show_name: $(_green $is_new_ver)\n"
     else
         get_latest_version $is_update_name
         [[ $is_run_ver == $latest_ver ]] && {
-            msg "\n$is_show_name 当前已经是最新版本了 ($is_run_ver).\n"
+            msg "\n$is_show_name 当前已经是最新版本了 ($is_run_ver). 如需强制更新请执行: $(_green "${brand:-BangBang} update ${is_update_name} -f")\n"
             exit
         }
         msg "\n发现 $is_show_name 新版本: $(_green $latest_ver)\n"

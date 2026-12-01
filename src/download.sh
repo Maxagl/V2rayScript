@@ -10,9 +10,12 @@ get_latest_version() {
         ;;
     sh)
         name="${is_core_name} 脚本"
-        # 优先检测仓库分支上的 v2ray.sh 版本号，若无则回退至 GitHub Releases
         local raw_ver=""
-        raw_ver=$(_wget -qO- "https://raw.githubusercontent.com/${is_sh_repo}/${branch}/v2ray.sh?v=${RANDOM}" 2>/dev/null | awk -F= '/^is_sh_ver=/{gsub(/"|\x27/,"",$2); print $2; exit}')
+        # 优先走 GitHub Contents API (无 raw CDN 5 分钟缓存延迟)，失败后回退 raw 与 Releases
+        raw_ver=$(_wget --header="Accept: application/vnd.github.raw" -qO- "https://api.github.com/repos/${is_sh_repo}/contents/v2ray.sh?ref=${branch}" 2>/dev/null | awk -F= '/^is_sh_ver=/{gsub(/["'"'"']/, "", $2); print $2; exit}')
+        if [[ -z ${raw_ver} ]]; then
+            raw_ver=$(_wget -qO- "https://raw.githubusercontent.com/${is_sh_repo}/${branch}/v2ray.sh?t=$(date +%s)" 2>/dev/null | awk -F= '/^is_sh_ver=/{gsub(/["'"'"']/, "", $2); print $2; exit}')
+        fi
         if [[ -n ${raw_ver} ]]; then
             latest_ver="${raw_ver}"
             unset name
@@ -46,6 +49,9 @@ download() {
     fi
     chmod 700 "${tmpdir}"
 
+    extra_wget_header=""
+    fallback_link=""
+
     case "${target}" in
     core)
         name="${is_core_name}"
@@ -62,15 +68,17 @@ download() {
     sh)
         name="${is_core_name} 脚本"
         tmpfile="${tmpdir}/sh.zip"
-        local primary_link="https://raw.githubusercontent.com/${is_sh_repo}/${branch}/code.zip"
+        local api_link="https://api.github.com/repos/${is_sh_repo}/contents/code.zip?ref=${branch}"
+        local raw_link="https://raw.githubusercontent.com/${is_sh_repo}/${branch}/code.zip?t=$(date +%s)"
         local release_link="https://github.com/${is_sh_repo}/releases/download/${latest_ver}/code.zip"
 
-        if [[ -n ${2:-} && ${latest_ver} != "${branch}" ]]; then
+        if [[ -n ${2:-} && ${latest_ver} != "${branch}" && ${latest_ver} != "force" && ${latest_ver} != *-BangBang ]]; then
             link="${release_link}"
-            fallback_link="${primary_link}"
+            fallback_link="${raw_link}"
         else
-            link="${primary_link}"
-            fallback_link="${release_link}"
+            link="${api_link}"
+            extra_wget_header="Accept: application/vnd.github.raw"
+            fallback_link="${raw_link}"
         fi
 
         download_file
@@ -87,12 +95,10 @@ download() {
         name="geoip.dat"
         tmpfile="${tmpdir}/geoip.dat"
         link="https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat"
-        fallback_link=""
         download_file
         name="geosite.dat"
         tmpfile="${tmpdir}/geosite.dat"
         link="https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat"
-        fallback_link=""
         download_file
         cp -f "${tmpdir}"/*.dat "${is_core_dir}/bin/"
         ;;
@@ -100,7 +106,6 @@ download() {
         name="Caddy"
         tmpfile="${tmpdir}/caddy.tar.gz"
         link="https://github.com/${is_caddy_repo}/releases/download/${latest_ver}/caddy_${latest_ver#v}_linux_${caddy_arch}.tar.gz"
-        fallback_link=""
         download_file
         if [[ -z $(type -P tar) ]]; then
             rm -rf "${tmpdir}"
@@ -113,16 +118,18 @@ download() {
     esac
 
     rm -rf "${tmpdir}"
-    unset latest_ver fallback_link
+    unset latest_ver fallback_link extra_wget_header
 }
 
 download_file() {
-    if _wget -t 5 -c "${link}" -O "${tmpfile}" && [[ -s ${tmpfile} ]]; then
+    local wargs=(-t 5)
+    [[ -n ${extra_wget_header:-} ]] && wargs+=(--header="${extra_wget_header}")
+    if _wget "${wargs[@]}" "${link}" -O "${tmpfile}" && [[ -s ${tmpfile} ]]; then
         return 0
     fi
     if [[ -n ${fallback_link:-} ]]; then
         rm -f "${tmpfile}"
-        if _wget -t 5 -c "${fallback_link}" -O "${tmpfile}" && [[ -s ${tmpfile} ]]; then
+        if _wget -t 5 "${fallback_link}" -O "${tmpfile}" && [[ -s ${tmpfile} ]]; then
             return 0
         fi
     fi

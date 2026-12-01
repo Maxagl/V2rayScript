@@ -1,0 +1,860 @@
+#!/bin/bash
+#
+# BangBangHy2 - BangBang Hysteria 2 一键安装与管理脚本
+# 彻底重构自 hysteria2-install，统一品牌为 BangBang，修复原版改密/伪装/防火墙清空等缺陷
+
+author="BangBang"
+brand="BangBang"
+script_ver="v1.0.0-BangBang"
+script_repo="${BANGBANG_SH_REPO:-Maxagl/V2rayScript}"
+script_branch="${BANGBANG_SH_BRANCH:-main}"
+
+# 路径常量
+hy_bin="/usr/local/bin/hysteria"
+hy_dir="/etc/hysteria"
+hy_conf="${hy_dir}/config.yaml"
+hy_meta="${hy_dir}/bangbang.conf"
+hy_client_dir="${hy_dir}/client"
+hy_service="/etc/systemd/system/hysteria-server.service"
+hy_cmd="/usr/local/bin/BangBangHy2"
+hy_cmd_lower="/usr/local/bin/bangbanghy2"
+hy_cmd_short="/usr/local/bin/hy2"
+hy_sysctl="/etc/sysctl.d/99-bangbang-hy2.conf"
+
+# 终端颜色
+red='\e[31m'
+green='\e[92m'
+yellow='\e[33m'
+cyan='\e[96m'
+none='\e[0m'
+
+_red() { echo -e "${red}$*${none}"; }
+_green() { echo -e "${green}$*${none}"; }
+_yellow() { echo -e "${yellow}$*${none}"; }
+_cyan() { echo -e "${cyan}$*${none}"; }
+_err() { echo -e "\n\e[41m错误!\e[0m $*\n" >&2; exit 1; }
+_warn() { echo -e "\n\e[43m\e[30m警告!\e[0m $*\n"; }
+
+pkg_cmd=""
+hy_arch=""
+proxy=""
+
+show_help() {
+    cat <<EOF
+${brand} Hysteria 2 管理脚本 (${script_ver}) by ${author}
+
+Usage: $0 [command] [options]
+  (无参数)             打开交互式管理菜单
+  install              安装 Hysteria 2
+  uninstall            彻底卸载 Hysteria 2
+  info | url | qr      查看节点配置 / 分享链接 / 二维码
+  status               查看服务运行状态
+  start|stop|restart   启动 / 停止 / 重启服务
+  log                  查看服务实时日志
+  update               更新 Hysteria 2 内核到最新版本
+  update-sh            更新 BangBangHy2 管理脚本
+  -p, --proxy <addr>   指定下载代理 (HTTP/HTTPS/SOCKS5)
+  -h, --help           显示此帮助信息
+EOF
+    exit 0
+}
+
+check_env() {
+    if [[ ${EUID} -ne 0 ]]; then
+        _err "请使用 ${yellow}root${none} 用户运行 ${brand} Hysteria 2 脚本."
+    fi
+
+    pkg_cmd=$(type -P apt-get || type -P dnf || type -P yum || true)
+    if [[ -z ${pkg_cmd} ]]; then
+        _err "仅支持使用 apt-get / dnf / yum 的 Linux 系统 (Ubuntu / Debian / CentOS / Rocky / Alma)."
+    fi
+
+    if [[ -z $(type -P systemctl) ]]; then
+        _err "此系统缺少 systemctl，无法管理 Hysteria 2 服务."
+    fi
+
+    case "$(uname -m)" in
+    amd64 | x86_64)
+        hy_arch="amd64"
+        ;;
+    *aarch64* | *arm64* | *armv8*)
+        hy_arch="arm64"
+        ;;
+    *)
+        _err "仅支持 64 位架构 (x86_64 / arm64)，当前架构: $(uname -m)"
+        ;;
+    esac
+}
+
+install_deps() {
+    local pkgs=("$@")
+    local missing=()
+    local p
+    for p in "${pkgs[@]}"; do
+        if [[ -z $(type -P "${p}") ]]; then
+            missing+=("${p}")
+        fi
+    done
+    [[ ${#missing[@]} -eq 0 ]] && return 0
+
+    _yellow "正在安装依赖: ${missing[*]} ..."
+    if [[ ${pkg_cmd} == *apt-get ]]; then
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq &>/dev/null || true
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${missing[@]}" &>/dev/null
+    else
+        "${pkg_cmd}" install -y -q "${missing[@]}" &>/dev/null || {
+            "${pkg_cmd}" install -y -q epel-release &>/dev/null || true
+            "${pkg_cmd}" makecache -q &>/dev/null || true
+            "${pkg_cmd}" install -y -q "${missing[@]}" &>/dev/null
+        }
+    fi
+}
+
+fetch_file() {
+    local url="$1"
+    local out="$2"
+    if [[ -n $(type -P curl) ]]; then
+        local args=(-fSL --connect-timeout 15 --max-time 300 --retry 3 --retry-delay 2 -o "${out}")
+        [[ -n ${proxy} ]] && args+=(-x "${proxy}")
+        curl "${args[@]}" "${url}"
+    else
+        local wargs=(--no-check-certificate --connect-timeout=15 --read-timeout=60 -t 3 -O "${out}")
+        if [[ -n ${proxy} ]]; then
+            https_proxy="${proxy}" http_proxy="${proxy}" wget "${wargs[@]}" "${url}"
+        else
+            wget "${wargs[@]}" "${url}"
+        fi
+    fi
+}
+
+is_valid_ip() {
+    local candidate="$1"
+    [[ ${candidate} =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || [[ ${candidate} =~ ^[0-9a-fA-F:]+$ && ${candidate} == *:* ]]
+}
+
+detect_public_ip() {
+    local family url raw candidate
+    local endpoints=(
+        "https://api.ipify.org"
+        "https://one.one.one.one/cdn-cgi/trace"
+        "https://ifconfig.me/ip"
+        "https://icanhazip.com"
+    )
+    for family in -4 -6; do
+        for url in "${endpoints[@]}"; do
+            if [[ -n $(type -P curl) ]]; then
+                raw=$(curl -fsSL --noproxy '*' "${family}" --connect-timeout 5 --max-time 8 "${url}" 2>/dev/null || true)
+            else
+                raw=$(wget --no-proxy --no-check-certificate "${family}" --timeout=6 -t 1 -qO- "${url}" 2>/dev/null || true)
+            fi
+            [[ -z ${raw} ]] && continue
+            if [[ ${url} == *cdn-cgi/trace* ]]; then
+                candidate=$(awk -F= '/^ip=/{print $2; exit}' <<<"${raw}")
+            else
+                candidate=$(head -n1 <<<"${raw}")
+            fi
+            candidate="${candidate//[[:space:]]/}"
+            if is_valid_ip "${candidate}"; then
+                echo "${candidate}"
+                return 0
+            fi
+        done
+    done
+    return 1
+}
+
+gen_random_pwd() {
+    if [[ -n $(type -P openssl) ]]; then
+        openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | head -c 16
+    else
+        tr -dc 'A-Za-z0-9' </dev/urandom | head -c 16
+    fi
+}
+
+is_udp_port_used() {
+    local p="$1"
+    if [[ -n $(type -P ss) ]]; then
+        ss -H -ulnp 2>/dev/null | awk '{print $4}' | grep -Eq "[:.]${p}$"
+    else
+        return 1
+    fi
+}
+
+is_valid_port() {
+    local p="$1"
+    [[ ${p} =~ ^[0-9]+$ && ${p} -ge 1 && ${p} -le 65535 ]]
+}
+
+# 安全移除由本脚本添加的端口跳跃 DNAT 规则 (绝不清空整张 PREROUTING 表)
+clear_hop_rules() {
+    if [[ -f ${hy_meta} ]]; then
+        local old_port="" old_start="" old_end=""
+        # shellcheck disable=SC1090
+        source "${hy_meta}" 2>/dev/null || true
+        old_port="${HY_PORT:-}"
+        old_start="${HY_HOP_START:-}"
+        old_end="${HY_HOP_END:-}"
+        if [[ -n ${old_port} && -n ${old_start} && -n ${old_end} ]]; then
+            if [[ -n $(type -P iptables) ]]; then
+                iptables -t nat -D PREROUTING -p udp --dport "${old_start}:${old_end}" -m comment --comment "bangbang-hy2-hop" -j REDIRECT --to-ports "${old_port}" 2>/dev/null || true
+                iptables -t nat -D PREROUTING -p udp --dport "${old_start}:${old_end}" -j DNAT --to-destination ":${old_port}" 2>/dev/null || true
+            fi
+            if [[ -n $(type -P ip6tables) ]]; then
+                ip6tables -t nat -D PREROUTING -p udp --dport "${old_start}:${old_end}" -m comment --comment "bangbang-hy2-hop" -j REDIRECT --to-ports "${old_port}" 2>/dev/null || true
+                ip6tables -t nat -D PREROUTING -p udp --dport "${old_start}:${old_end}" -j DNAT --to-destination ":${old_port}" 2>/dev/null || true
+            fi
+        fi
+    fi
+}
+
+apply_hop_rules() {
+    local port="$1"
+    local start="$2"
+    local end="$3"
+    [[ -z ${start} || -z ${end} ]] && return 0
+
+    if [[ -z $(type -P iptables) ]]; then
+        _warn "系统未安装 iptables，跳过端口跳跃规则配置."
+        return 1
+    fi
+
+    iptables -t nat -A PREROUTING -p udp --dport "${start}:${end}" -m comment --comment "bangbang-hy2-hop" -j REDIRECT --to-ports "${port}"
+    if [[ -n $(type -P ip6tables) ]]; then
+        ip6tables -t nat -A PREROUTING -p udp --dport "${start}:${end}" -m comment --comment "bangbang-hy2-hop" -j REDIRECT --to-ports "${port}" 2>/dev/null || true
+    fi
+    if [[ -n $(type -P netfilter-persistent) ]]; then
+        netfilter-persistent save &>/dev/null || true
+    fi
+}
+
+# 优化 UDP 缓冲区以提升 Hysteria 2 QUIC 吞吐性能
+tune_udp_buffers() {
+    mkdir -p /etc/sysctl.d
+    cat >"${hy_sysctl}" <<EOF
+# Managed by ${brand} Hysteria 2 - QUIC/UDP buffer tuning
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+EOF
+    sysctl -p "${hy_sysctl}" &>/dev/null || true
+}
+
+install_hy_binary() {
+    local url="https://github.com/apernet/hysteria/releases/latest/download/hysteria-linux-${hy_arch}"
+    local tmpbin
+    tmpbin=$(mktemp -t "${brand}-hy2.XXXXXX")
+    _yellow "正在从官方仓库下载 Hysteria 2 内核 (${hy_arch})..."
+    if ! fetch_file "${url}" "${tmpbin}" || [[ ! -s ${tmpbin} ]]; then
+        rm -f "${tmpbin}"
+        _err "下载 Hysteria 2 内核失败: ${url}"
+    fi
+    chmod +x "${tmpbin}"
+    if ! "${tmpbin}" version &>/dev/null; then
+        rm -f "${tmpbin}"
+        _err "下载的 Hysteria 2 二进制校验失败."
+    fi
+    mv -f "${tmpbin}" "${hy_bin}"
+    _green "Hysteria 2 内核安装成功: $("${hy_bin}" version 2>/dev/null | head -n1)"
+}
+
+install_systemd_service() {
+    cat >"${hy_service}" <<EOF
+[Unit]
+Description=${brand} Hysteria 2 Service
+Documentation=https://v2.hysteria.network/
+After=network.target network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=${hy_bin} server --config ${hy_conf}
+Restart=on-failure
+RestartSec=3
+LimitNPROC=10000
+LimitNOFILE=1048576
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable hysteria-server &>/dev/null
+}
+
+# 将脚本自身安装为系统命令 BangBangHy2 / bangbanghy2 / hy2
+install_self_cmd() {
+    local self_path="${BASH_SOURCE[0]}"
+    if [[ -f ${self_path} && ${self_path} != "${hy_cmd}" ]]; then
+        cp -f "${self_path}" "${hy_cmd}"
+        chmod +x "${hy_cmd}"
+    elif [[ ! -f ${hy_cmd} ]]; then
+        # 通过 bash <(curl ...) 运行时，拉取一份副本到 /usr/local/bin/BangBangHy2
+        fetch_file "https://raw.githubusercontent.com/${script_repo}/${script_branch}/BangBangHy2" "${hy_cmd}" 2>/dev/null && chmod +x "${hy_cmd}" || true
+    fi
+    if [[ -f ${hy_cmd} ]]; then
+        ln -sf "${hy_cmd}" "${hy_cmd_lower}"
+        ln -sf "${hy_cmd}" "${hy_cmd_short}"
+    fi
+}
+
+prompt_cert() {
+    _green "Hysteria 2 证书配置方式："
+    echo -e " ${green}1.${none} 自签证书 (www.bing.com，无需域名，推荐快速开箱) ${yellow}[默认]${none}"
+    echo -e " ${green}2.${none} ACME 自动申请 Let's Encrypt 证书 (需自有域名并解析到本机)"
+    echo -e " ${green}3.${none} 自定义已有证书路径"
+    echo
+    local choice
+    read -rp "请输入选项 [1-3]: " choice
+
+    mkdir -p "${hy_dir}"
+    case "${choice}" in
+    2)
+        local domain domain_ip
+        read -rp "请输入已解析到本机 IP (${HY_SERVER_IP}) 的域名: " domain
+        [[ -z ${domain} ]] && _err "未输入域名，取消操作."
+
+        install_deps curl socat openssl
+        if [[ ${pkg_cmd} == *apt-get ]]; then
+            install_deps cron
+            systemctl enable --now cron &>/dev/null || true
+        else
+            install_deps cronie
+            systemctl enable --now crond &>/dev/null || true
+        fi
+
+        domain_ip=$(getent ahosts "${domain}" 2>/dev/null | awk '{print $1}' | head -n1 || true)
+        if [[ -n ${domain_ip} && ${domain_ip} != "${HY_SERVER_IP}" ]]; then
+            _warn "检测到域名 ${domain} 解析为 ${domain_ip}，与本机 IP (${HY_SERVER_IP}) 不一致。"
+            local cont
+            read -rp "是否仍继续申请证书? [y/N]: " cont
+            [[ ${cont,,} != "y" ]] && exit 1
+        fi
+
+        if [[ ! -x /root/.acme.sh/acme.sh ]]; then
+            curl -fsSL https://get.acme.sh | sh -s "email=$(gen_random_pwd)@example.com" || _err "安装 acme.sh 失败."
+        fi
+        /root/.acme.sh/acme.sh --set-default-ca --server letsencrypt
+        local acme_flags=(--issue -d "${domain}" --standalone -k ec-256)
+        [[ ${HY_SERVER_IP} == *:* ]] && acme_flags+=(--listen-v6)
+        /root/.acme.sh/acme.sh "${acme_flags[@]}" || _err "ACME 证书签发失败，请确认 80 端口未被占用且域名解析正确."
+
+        HY_CERT_PATH="${hy_dir}/cert.crt"
+        HY_KEY_PATH="${hy_dir}/private.key"
+        /root/.acme.sh/acme.sh --install-cert -d "${domain}" --ecc \
+            --key-file "${HY_KEY_PATH}" \
+            --fullchain-file "${HY_CERT_PATH}" \
+            --reloadcmd "systemctl restart hysteria-server" || _err "安装证书失败."
+
+        chmod 644 "${HY_CERT_PATH}"
+        chmod 600 "${HY_KEY_PATH}"
+        HY_SNI="${domain}"
+        HY_INSECURE="0"
+        _green "Let's Encrypt 证书申请并安装成功 (${domain})."
+        ;;
+    3)
+        read -rp "请输入证书公钥 (.crt/.pem) 路径: " HY_CERT_PATH
+        read -rp "请输入证书私钥 (.key) 路径: " HY_KEY_PATH
+        read -rp "请输入证书对应域名 (SNI): " HY_SNI
+        [[ ! -f ${HY_CERT_PATH} || ! -f ${HY_KEY_PATH} ]] && _err "证书或私钥文件不存在."
+        [[ -z ${HY_SNI} ]] && _err "域名 (SNI) 不能为空."
+        HY_INSECURE="0"
+        ;;
+    *)
+        install_deps openssl
+        HY_CERT_PATH="${hy_dir}/cert.crt"
+        HY_KEY_PATH="${hy_dir}/private.key"
+        HY_SNI="www.bing.com"
+        HY_INSECURE="1"
+        openssl ecparam -genkey -name prime256v1 -out "${HY_KEY_PATH}" 2>/dev/null || _err "生成自签私钥失败."
+        openssl req -new -x509 -days 3650 -key "${HY_KEY_PATH}" -out "${HY_CERT_PATH}" -subj "/CN=${HY_SNI}" 2>/dev/null || _err "生成自签证书失败."
+        chmod 644 "${HY_CERT_PATH}"
+        chmod 600 "${HY_KEY_PATH}"
+        _green "已生成自签证书 (SNI: ${HY_SNI})，私钥权限已加固为 600."
+        ;;
+    esac
+}
+
+prompt_port() {
+    local p
+    while true; do
+        read -rp "请设置 Hysteria 2 监听 UDP 端口 [1-65535] (回车随机): " p
+        if [[ -z ${p} ]]; then
+            p=$(shuf -i 10000-60000 -n 1)
+        fi
+        if ! is_valid_port "${p}"; then
+            _red "端口格式无效，请输入 1-65535 之间的数字."
+            continue
+        fi
+        if is_udp_port_used "${p}"; then
+            _red "UDP 端口 ${p} 已被占用，请更换其他端口."
+            continue
+        fi
+        HY_PORT="${p}"
+        break
+    done
+    _yellow "将使用 UDP 端口: ${HY_PORT}"
+}
+
+prompt_port_hopping() {
+    _green "端口模式选择："
+    echo -e " ${green}1.${none} 单端口模式 ${yellow}[默认]${none}"
+    echo -e " ${green}2.${none} 端口跳跃模式 (Port Hopping，有效抵抗运营商 UDP 限速)"
+    echo
+    local choice
+    read -rp "请输入选项 [1-2]: " choice
+    HY_HOP_START=""
+    HY_HOP_END=""
+
+    if [[ ${choice} == "2" ]]; then
+        local s e
+        while true; do
+            read -rp "起始端口 (建议 20000-50000): " s
+            read -rp "结束端口 (需大于起始端口，建议跨度 1000-5000): " e
+            if ! is_valid_port "${s}" || ! is_valid_port "${e}" || [[ ${s} -ge ${e} ]]; then
+                _red "端口范围无效，请确保起始端口 < 结束端口 且都在 1-65535 内."
+                continue
+            fi
+            HY_HOP_START="${s}"
+            HY_HOP_END="${e}"
+            break
+        done
+        _yellow "已配置 UDP 端口跳跃范围: ${HY_HOP_START}-${HY_HOP_END} -> ${HY_PORT}"
+    else
+        _yellow "使用单端口模式: ${HY_PORT}"
+    fi
+}
+
+prompt_password() {
+    local pwd
+    read -rp "请设置 Hysteria 2 连接密码 (回车随机生成 16 位强密码): " pwd
+    if [[ -z ${pwd} ]]; then
+        pwd=$(gen_random_pwd)
+    fi
+    HY_PASSWORD="${pwd}"
+    _yellow "连接密码: ${HY_PASSWORD}"
+}
+
+prompt_masquerade() {
+    local site
+    read -rp "请输入伪装网站域名 (不含 https://，回车默认 www.bing.com): " site
+    site="${site#https://}"
+    site="${site#http://}"
+    site="${site%/}"
+    [[ -z ${site} ]] && site="www.bing.com"
+    HY_MASQ_SITE="${site}"
+    _yellow "伪装目标网站: https://${HY_MASQ_SITE}"
+}
+
+save_meta() {
+    mkdir -p "${hy_dir}"
+    cat >"${hy_meta}" <<EOF
+HY_SERVER_IP="${HY_SERVER_IP}"
+HY_PORT="${HY_PORT}"
+HY_HOP_START="${HY_HOP_START}"
+HY_HOP_END="${HY_HOP_END}"
+HY_PASSWORD="${HY_PASSWORD}"
+HY_CERT_PATH="${HY_CERT_PATH}"
+HY_KEY_PATH="${HY_KEY_PATH}"
+HY_SNI="${HY_SNI}"
+HY_INSECURE="${HY_INSECURE}"
+HY_MASQ_SITE="${HY_MASQ_SITE}"
+EOF
+    chmod 600 "${hy_meta}"
+}
+
+load_meta() {
+    if [[ ! -f ${hy_meta} ]]; then
+        _err "未检测到 ${brand} Hysteria 2 配置 (${hy_meta})，请先执行安装."
+    fi
+    # shellcheck disable=SC1090
+    source "${hy_meta}"
+}
+
+# 根据元数据统一渲染服务端与客户端配置，确保所有文件与分享链接 100% 同步
+render_configs() {
+    mkdir -p "${hy_dir}" "${hy_client_dir}"
+
+    cat >"${hy_conf}" <<EOF
+listen: :${HY_PORT}
+
+tls:
+  cert: ${HY_CERT_PATH}
+  key: ${HY_KEY_PATH}
+
+quic:
+  initStreamReceiveWindow: 8388608
+  maxStreamReceiveWindow: 8388608
+  initConnReceiveWindow: 20971520
+  maxConnReceiveWindow: 20971520
+
+auth:
+  type: password
+  password: ${HY_PASSWORD}
+
+masquerade:
+  type: proxy
+  proxy:
+    url: https://${HY_MASQ_SITE}
+    rewriteHost: true
+EOF
+    chmod 600 "${hy_conf}"
+
+    local server_host="${HY_SERVER_IP}"
+    if [[ ${HY_INSECURE} == "0" && -n ${HY_SNI} ]]; then
+        server_host="${HY_SNI}"
+    elif [[ ${server_host} == *:* ]]; then
+        server_host="[${server_host}]"
+    fi
+
+    local client_port="${HY_PORT}"
+    local uri_query="sni=${HY_SNI}&insecure=${HY_INSECURE}"
+    if [[ -n ${HY_HOP_START} && -n ${HY_HOP_END} ]]; then
+        client_port="${HY_PORT},${HY_HOP_START}-${HY_HOP_END}"
+        uri_query="mport=${HY_HOP_START}-${HY_HOP_END}&${uri_query}"
+    fi
+
+    local insecure_bool="true"
+    [[ ${HY_INSECURE} == "0" ]] && insecure_bool="false"
+
+    cat >"${hy_client_dir}/hy2-client.yaml" <<EOF
+server: ${server_host}:${client_port}
+
+auth: ${HY_PASSWORD}
+
+tls:
+  sni: ${HY_SNI}
+  insecure: ${insecure_bool}
+
+quic:
+  initStreamReceiveWindow: 8388608
+  maxStreamReceiveWindow: 8388608
+  initConnReceiveWindow: 20971520
+  maxConnReceiveWindow: 20971520
+
+fastOpen: true
+
+socks5:
+  listen: 127.0.0.1:5678
+
+transport:
+  udp:
+    hopInterval: 30s
+EOF
+
+    cat >"${hy_client_dir}/hy2-client.json" <<EOF
+{
+  "server": "${server_host}:${client_port}",
+  "auth": "${HY_PASSWORD}",
+  "tls": {
+    "sni": "${HY_SNI}",
+    "insecure": ${insecure_bool}
+  },
+  "quic": {
+    "initStreamReceiveWindow": 8388608,
+    "maxStreamReceiveWindow": 8388608,
+    "initConnReceiveWindow": 20971520,
+    "maxConnReceiveWindow": 20971520
+  },
+  "socks5": {
+    "listen": "127.0.0.1:5678"
+  },
+  "transport": {
+    "udp": {
+      "hopInterval": "30s"
+    }
+  }
+}
+EOF
+
+    local node_tag="${brand}-Hy2-${HY_SERVER_IP}"
+    local share_url="hysteria2://${HY_PASSWORD}@${server_host}:${HY_PORT}/?${uri_query}#${node_tag}"
+    printf '%s\n' "${share_url}" >"${hy_client_dir}/url.txt"
+    chmod 600 "${hy_client_dir}/hy2-client.yaml" "${hy_client_dir}/hy2-client.json" "${hy_client_dir}/url.txt"
+}
+
+show_info() {
+    load_meta
+    local url
+    url=$(cat "${hy_client_dir}/url.txt" 2>/dev/null || true)
+    echo
+    _cyan "================ ${brand} Hysteria 2 节点信息 ================"
+    echo -e " 服务器地址 : ${green}${HY_SERVER_IP}${none}"
+    echo -e " 监听端口   : ${green}${HY_PORT} (UDP)${none}"
+    if [[ -n ${HY_HOP_START} && -n ${HY_HOP_END} ]]; then
+        echo -e " 端口跳跃   : ${green}${HY_HOP_START}-${HY_HOP_END} (UDP)${none}"
+    fi
+    echo -e " 连接密码   : ${green}${HY_PASSWORD}${none}"
+    echo -e " 证书 SNI   : ${green}${HY_SNI}${none}"
+    echo -e " 跳过验证   : ${green}$([[ ${HY_INSECURE} == "1" ]] && echo "是 (自签证书)" || echo "否 (正式证书)")${none}"
+    echo -e " 伪装网站   : ${green}https://${HY_MASQ_SITE}${none}"
+    echo -e " 客户端文件 : ${yellow}${hy_client_dir}/hy2-client.yaml${none}"
+    echo -e "--------------------------------------------------------------"
+    echo -e " 节点分享链接 (v2rayN / Shadowrocket / Clash Verge / Nekoray):"
+    echo -e " ${green}${url}${none}"
+    _cyan "=============================================================="
+    echo
+}
+
+show_url() {
+    load_meta
+    cat "${hy_client_dir}/url.txt"
+}
+
+show_qr() {
+    load_meta
+    local url
+    url=$(cat "${hy_client_dir}/url.txt")
+    echo
+    if [[ -n $(type -P qrencode) ]]; then
+        qrencode -t ANSIUTF8 "${url}"
+    else
+        _warn "未安装 qrencode，请执行 ${pkg_cmd} install -y qrencode 后重试."
+    fi
+    echo
+    _green "${url}"
+    echo
+}
+
+do_install() {
+    _cyan "\n........... ${brand} Hysteria 2 安装脚本 (${script_ver}) ..........\n"
+
+    install_deps curl openssl
+    HY_SERVER_IP=$(detect_public_ip) || _err "探测服务器公网 IP 失败，请检查网络连接."
+    _green "检测到服务器公网 IP: ${HY_SERVER_IP}"
+
+    install_hy_binary
+    prompt_cert
+    prompt_port
+    prompt_port_hopping
+    prompt_password
+    prompt_masquerade
+
+    clear_hop_rules
+    save_meta
+    render_configs
+    apply_hop_rules "${HY_PORT}" "${HY_HOP_START}" "${HY_HOP_END}" || true
+    tune_udp_buffers
+    install_systemd_service
+    install_self_cmd
+
+    systemctl restart hysteria-server
+    sleep 1
+    if systemctl is-active --quiet hysteria-server; then
+        _green "\n${brand} Hysteria 2 安装并启动成功!"
+        show_info
+        echo -e " 提示: 请确保 VPS 防火墙与云厂商安全组放行 ${yellow}UDP ${HY_PORT}${none}$([[ -n ${HY_HOP_START} ]] && echo " 及 ${yellow}UDP ${HY_HOP_START}-${HY_HOP_END}${none}")."
+        echo -e " 管理命令: 直接输入 ${cyan}BangBangHy2${none} (或 ${cyan}hy2${none}) 即可随时打开管理菜单.\n"
+    else
+        _red "Hysteria 2 启动失败，最近错误日志如下:"
+        journalctl -u hysteria-server -n 20 --no-pager
+        exit 1
+    fi
+}
+
+do_uninstall() {
+    local confirm
+    read -rp "确认彻底卸载 ${brand} Hysteria 2 及其配置? [y/N]: " confirm
+    [[ ${confirm,,} != "y" ]] && { _yellow "已取消卸载."; return 0; }
+
+    clear_hop_rules
+    systemctl stop hysteria-server &>/dev/null || true
+    systemctl disable hysteria-server &>/dev/null || true
+    rm -f "${hy_service}" /lib/systemd/system/hysteria-server.service /lib/systemd/system/hysteria-server@.service
+    systemctl daemon-reload &>/dev/null || true
+    rm -rf "${hy_bin}" "${hy_dir}" "${hy_sysctl}" "${hy_cmd}" "${hy_cmd_lower}" "${hy_cmd_short}"
+    sysctl --system &>/dev/null || true
+    _green "${brand} Hysteria 2 已彻底卸载完成!"
+}
+
+do_modify() {
+    load_meta
+    echo
+    _cyan "修改 ${brand} Hysteria 2 配置："
+    echo -e " ${green}1.${none} 修改监听端口"
+    echo -e " ${green}2.${none} 修改端口跳跃范围"
+    echo -e " ${green}3.${none} 修改连接密码"
+    echo -e " ${green}4.${none} 修改证书 / SNI"
+    echo -e " ${green}5.${none} 修改伪装网站"
+    echo -e " ${green}0.${none} 返回"
+    echo
+    local choice
+    read -rp "请选择 [0-5]: " choice
+    case "${choice}" in
+    1)
+        clear_hop_rules
+        prompt_port
+        save_meta
+        render_configs
+        apply_hop_rules "${HY_PORT}" "${HY_HOP_START}" "${HY_HOP_END}" || true
+        ;;
+    2)
+        clear_hop_rules
+        prompt_port_hopping
+        save_meta
+        render_configs
+        apply_hop_rules "${HY_PORT}" "${HY_HOP_START}" "${HY_HOP_END}" || true
+        ;;
+    3)
+        prompt_password
+        save_meta
+        render_configs
+        ;;
+    4)
+        prompt_cert
+        save_meta
+        render_configs
+        ;;
+    5)
+        prompt_masquerade
+        save_meta
+        render_configs
+        ;;
+    0 | "")
+        return 0
+        ;;
+    *)
+        _red "无效选项."
+        return 1
+        ;;
+    esac
+
+    systemctl restart hysteria-server
+    sleep 1
+    if systemctl is-active --quiet hysteria-server; then
+        _green "配置已更新并重启生效!"
+        show_info
+    else
+        _red "服务重启失败，请查看日志: journalctl -u hysteria-server -n 20"
+    fi
+}
+
+do_service_switch() {
+    echo
+    echo -e " ${green}1.${none} 启动 Hysteria 2"
+    echo -e " ${green}2.${none} 停止 Hysteria 2"
+    echo -e " ${green}3.${none} 重启 Hysteria 2"
+    echo -e " ${green}4.${none} 查看运行状态"
+    echo -e " ${green}5.${none} 查看实时日志"
+    echo
+    local choice
+    read -rp "请选择 [1-5]: " choice
+    case "${choice}" in
+    1) systemctl enable --now hysteria-server && _green "已启动 Hysteria 2." ;;
+    2) systemctl stop hysteria-server && _yellow "已停止 Hysteria 2." ;;
+    3) systemctl restart hysteria-server && _green "已重启 Hysteria 2." ;;
+    4) systemctl status hysteria-server --no-pager ;;
+    5) journalctl -u hysteria-server -f ;;
+    *) return 0 ;;
+    esac
+}
+
+do_update_core() {
+    install_hy_binary
+    if systemctl is-active --quiet hysteria-server; then
+        systemctl restart hysteria-server
+        _green "Hysteria 2 内核已更新并重启."
+    fi
+}
+
+do_update_sh() {
+    local url="https://raw.githubusercontent.com/${script_repo}/${script_branch}/BangBangHy2?t=$(date +%s)"
+    local tmpsh
+    tmpsh=$(mktemp -t "${brand}-hy2sh.XXXXXX")
+    _yellow "正在更新 BangBangHy2 管理脚本..."
+    if fetch_file "${url}" "${tmpsh}" && bash -n "${tmpsh}" 2>/dev/null; then
+        mv -f "${tmpsh}" "${hy_cmd}"
+        chmod +x "${hy_cmd}"
+        ln -sf "${hy_cmd}" "${hy_cmd_lower}"
+        ln -sf "${hy_cmd}" "${hy_cmd_short}"
+        _green "BangBangHy2 脚本更新成功!"
+    else
+        rm -f "${tmpsh}"
+        _err "更新 BangBangHy2 脚本失败."
+    fi
+}
+
+show_menu() {
+    [[ -t 1 && -n ${TERM:-} ]] && clear
+    local status_str
+    if systemctl is-active --quiet hysteria-server 2>/dev/null; then
+        status_str="${green}running${none}"
+    else
+        status_str="${red}stopped${none}"
+    fi
+    local ver_str="未安装"
+    [[ -x ${hy_bin} ]] && ver_str=$("${hy_bin}" version 2>/dev/null | awk '/Version:/{print $2; exit}')
+
+    echo "============================================================="
+    echo -e "       ${cyan}${brand} Hysteria 2 管理面板${none} (${script_ver})"
+    echo -e "       内核版本: ${yellow}${ver_str}${none}   运行状态: ${status_str}"
+    echo "============================================================="
+    echo -e " ${green}1.${none} 安装 Hysteria 2"
+    echo -e " ${red}2.${none} 卸载 Hysteria 2"
+    echo " -------------------------------------------------------------"
+    echo -e " ${green}3.${none} 启动 / 停止 / 重启 / 查看状态与日志"
+    echo -e " ${green}4.${none} 修改配置 (端口 / 端口跳跃 / 密码 / 证书 / 伪装网站)"
+    echo -e " ${green}5.${none} 查看节点配置与分享链接"
+    echo -e " ${green}6.${none} 显示节点二维码"
+    echo -e " ${green}7.${none} 更新 Hysteria 2 内核"
+    echo -e " ${green}8.${none} 更新 BangBangHy2 脚本"
+    echo " -------------------------------------------------------------"
+    echo -e " ${green}0.${none} 退出"
+    echo
+    local choice
+    read -rp "请输入选项 [0-8]: " choice
+    case "${choice}" in
+    1) do_install ;;
+    2) do_uninstall ;;
+    3) do_service_switch ;;
+    4) do_modify ;;
+    5) show_info ;;
+    6) show_qr ;;
+    7) do_update_core ;;
+    8) do_update_sh ;;
+    0 | "") exit 0 ;;
+    *) _red "无效选项." ;;
+    esac
+}
+
+main() {
+    local subcmd=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+        -h | --help)
+            show_help
+            ;;
+        -p | --proxy)
+            [[ $# -lt 2 || -z $2 ]] && _err "(-p/--proxy) 缺少代理地址参数."
+            proxy="$2"
+            shift 2
+            ;;
+        *)
+            subcmd="$1"
+            shift
+            ;;
+        esac
+    done
+
+    check_env
+
+    case "${subcmd}" in
+    "") show_menu ;;
+    install) do_install ;;
+    uninstall) do_uninstall ;;
+    info) show_info ;;
+    url) show_url ;;
+    qr) show_qr ;;
+    status) systemctl status hysteria-server --no-pager ;;
+    start) systemctl enable --now hysteria-server && _green "已启动 Hysteria 2." ;;
+    stop) systemctl stop hysteria-server && _yellow "已停止 Hysteria 2." ;;
+    restart) systemctl restart hysteria-server && _green "已重启 Hysteria 2." ;;
+    log) journalctl -u hysteria-server -f ;;
+    update) do_update_core ;;
+    update-sh) do_update_sh ;;
+    *) _err "未知命令: ${subcmd}，请使用 $0 -h 查看帮助." ;;
+    esac
+}
+
+main "$@"
