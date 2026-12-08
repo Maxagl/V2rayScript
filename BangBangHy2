@@ -340,7 +340,7 @@ prompt_cert() {
         fi
         /root/.acme.sh/acme.sh --set-default-ca --server letsencrypt
         /root/.acme.sh/acme.sh --register-account -m "${acme_email}" --server letsencrypt &>/dev/null || true
-        local acme_flags=(--issue -d "${domain}" --standalone -k ec-256)
+        local acme_flags=(--issue -d "${domain}" --standalone -k ec-384)
         [[ ${HY_SERVER_IP} == *:* ]] && acme_flags+=(--listen-v6)
         /root/.acme.sh/acme.sh "${acme_flags[@]}" || _err "ACME 证书签发失败，请确认 80 端口未被占用且域名解析正确."
 
